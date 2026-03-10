@@ -1,5 +1,5 @@
 <script>
-  import { createEventDispatcher } from 'svelte'
+  import { createEventDispatcher, tick } from 'svelte'
   import { fontCatalog, getFont, getRecommendedFonts, getTheme, noteFontThemes } from '../../lib/fontCatalog'
 
   export let titleDraft = ''
@@ -28,6 +28,7 @@
   let textareaRefs = {}
   let slashState = { blockId: '', query: '', index: 0 }
   let appliedFocusKey = 0
+  let editingBlockId = ''
 
   $: activeBlock = blocks.find((block) => block.id === selectedBlockId) ?? blocks[0] ?? null
   $: recommendedFonts = getRecommendedFonts(activeBlock?.type ?? 'paragraph')
@@ -36,22 +37,89 @@
   $: isEmptyCanvas = blocks.every((block) => !(block.text ?? '').trim())
   $: slashCandidates = blockMenu.filter((item) => item.label.toLowerCase().includes(`/${slashState.query}`.toLowerCase()))
   $: if (focusRequest?.blockId && focusRequest?.key && focusRequest.key !== appliedFocusKey) {
-    const node = textareaRefs[focusRequest.blockId]
-    if (node) {
-      appliedFocusKey = focusRequest.key
-      requestAnimationFrame(() => {
-        node.focus()
-        const pos = focusRequest.caret === 'start' ? 0 : node.value.length
-        node.setSelectionRange(pos, pos)
-        autoResize(node)
-      })
-    }
+    applyFocusRequest(focusRequest)
   }
 
   function autoResize(node) {
     if (!node) return
     node.style.height = '0px'
     node.style.height = `${Math.max(node.scrollHeight, 34)}px`
+  }
+
+  async function applyFocusRequest(request) {
+    appliedFocusKey = request.key
+    editingBlockId = request.blockId
+    await tick()
+    const node = textareaRefs[request.blockId]
+    if (!node) return
+    requestAnimationFrame(() => {
+      node.focus()
+      const pos = request.caret === 'start' ? 0 : node.value.length
+      node.setSelectionRange(pos, pos)
+      autoResize(node)
+    })
+  }
+
+  function escapeHtml(text = '') {
+    return text
+      .replaceAll('&', '&amp;')
+      .replaceAll('<', '&lt;')
+      .replaceAll('>', '&gt;')
+  }
+
+  function renderInlineMarkdown(text = '') {
+    let html = escapeHtml(text)
+    html = html.replace(/`([^`]+)`/g, '<code>$1</code>')
+    html = html.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
+    html = html.replace(/\*([^*]+)\*/g, '<em>$1</em>')
+    html = html.replace(/\$([^$]+)\$/g, '<span class="md-math">$1</span>')
+    return html
+  }
+
+  function renderMarkdownPreview(text = '') {
+    const trimmed = text.trim()
+    if (!trimmed) return ''
+
+    const lines = text.split('\n')
+    if (lines.every((line) => /^[-*+]\s+/.test(line.trim()))) {
+      return `<ul>${lines
+        .map((line) => `<li>${renderInlineMarkdown(line.replace(/^[-*+]\s+/, ''))}</li>`)
+        .join('')}</ul>`
+    }
+
+    const heading = trimmed.match(/^(#{1,6})\s+(.+)$/)
+    if (heading) {
+      const level = Math.min(heading[1].length, 6)
+      return `<div class="md-heading md-h${level}">${renderInlineMarkdown(heading[2])}</div>`
+    }
+
+    const quote = trimmed.match(/^>\s+(.+)$/)
+    if (quote) {
+      return `<blockquote>${renderInlineMarkdown(quote[1])}</blockquote>`
+    }
+
+    const fenced = text.match(/^```([\s\S]*?)```$/)
+    if (fenced) {
+      return `<pre><code>${escapeHtml(fenced[1].trim())}</code></pre>`
+    }
+
+    return text
+      .split('\n')
+      .map((line) => `<p>${line.trim() ? renderInlineMarkdown(line) : '<br>'}</p>`)
+      .join('')
+  }
+
+  async function startEditing(blockId) {
+    editingBlockId = blockId
+    dispatch('selectblock', { blockId })
+    await tick()
+    const node = textareaRefs[blockId]
+    if (node) {
+      node.focus()
+      const pos = node.value.length
+      node.setSelectionRange(pos, pos)
+      autoResize(node)
+    }
   }
 
   function updateSlashState(blockId, value, selectionStart) {
@@ -103,6 +171,15 @@
     }
   }
 
+  function handleBlockBlur(blockId) {
+    if (editingBlockId === blockId) {
+      editingBlockId = ''
+    }
+    if (slashState.blockId === blockId) {
+      slashState = { blockId: '', query: '', index: 0 }
+    }
+  }
+
   function onBlockKeydown(block, event) {
     const node = event.currentTarget
     const value = node.value ?? ''
@@ -149,11 +226,13 @@
     }
 
     if (event.key === 'ArrowUp' && start === 0 && end === 0) {
+      event.preventDefault()
       dispatch('movefocus', { blockId: block.id, direction: 'up' })
       return
     }
 
     if (event.key === 'ArrowDown' && start === value.length && end === value.length) {
+      event.preventDefault()
       dispatch('movefocus', { blockId: block.id, direction: 'down' })
     }
   }
@@ -239,40 +318,58 @@
           class={`canvas-edit-block canvas-edit-${block.type}`}
         >
           <div class="canvas-block-toolbar">
-            <span class="block-chip light">{block.type}</span>
-            <select
-              class="block-font-select light"
-              value={block.fontToken}
-              on:change={(event) => updateBlock(block.id, { fontToken: event.currentTarget.value })}
-            >
-              {#each fontCatalog as font}
-                <option value={font.id}>{font.display_name}</option>
-              {/each}
-            </select>
+            {#if editingBlockId === block.id || selectedBlockId === block.id}
+              <span class="block-chip light">{block.type}</span>
+              <select
+                class="block-font-select light"
+                value={block.fontToken}
+                on:change={(event) => updateBlock(block.id, { fontToken: event.currentTarget.value })}
+              >
+                {#each fontCatalog as font}
+                  <option value={font.id}>{font.display_name}</option>
+                {/each}
+              </select>
+            {/if}
           </div>
 
-          <textarea
-            bind:this={textareaRefs[block.id]}
-            class={`canvas-block-input type-${block.type}`}
-            style={`font-family:${getFont(block.fontToken).css_font_family};`}
-            rows="1"
-            value={block.text}
-            placeholder={
-              block.type === 'ink'
-                ? 'Ink overlay note or pen chunk label'
-                : 'Write block content'
-            }
-            on:focus={(event) => {
-              dispatch('selectblock', { blockId: block.id })
-              autoResize(event.currentTarget)
-            }}
-            on:click={(event) => updateSlashState(block.id, event.currentTarget.value, event.currentTarget.selectionStart ?? 0)}
-            on:input={(event) => {
-              autoResize(event.currentTarget)
-              handleSlashInput(block, event.currentTarget.value, event.currentTarget.selectionStart ?? 0)
-            }}
-            on:keydown={(event) => onBlockKeydown(block, event)}
-          ></textarea>
+          {#if editingBlockId === block.id}
+            <textarea
+              bind:this={textareaRefs[block.id]}
+              class={`canvas-block-input type-${block.type}`}
+              style={`font-family:${getFont(block.fontToken).css_font_family};`}
+              rows="1"
+              value={block.text}
+              placeholder={
+                block.type === 'ink'
+                  ? 'Ink overlay note or pen chunk label'
+                  : 'Write block content'
+              }
+              on:focus={(event) => {
+                dispatch('selectblock', { blockId: block.id })
+                autoResize(event.currentTarget)
+              }}
+              on:blur={() => handleBlockBlur(block.id)}
+              on:click={(event) => updateSlashState(block.id, event.currentTarget.value, event.currentTarget.selectionStart ?? 0)}
+              on:input={(event) => {
+                autoResize(event.currentTarget)
+                handleSlashInput(block, event.currentTarget.value, event.currentTarget.selectionStart ?? 0)
+              }}
+              on:keydown={(event) => onBlockKeydown(block, event)}
+            ></textarea>
+          {:else}
+            <button
+              type="button"
+              class={`canvas-block-preview type-${block.type} ${!block.text ? 'is-placeholder' : ''}`}
+              style={`font-family:${getFont(block.fontToken).css_font_family};`}
+              on:click={() => startEditing(block.id)}
+            >
+              {#if block.text?.trim()}
+                {@html renderMarkdownPreview(block.text)}
+              {:else}
+                Write block content
+              {/if}
+            </button>
+          {/if}
           {#if slashState.blockId === block.id && slashCandidates.length > 0}
             <div class="inline-slash-menu">
               {#each slashCandidates as item, index}

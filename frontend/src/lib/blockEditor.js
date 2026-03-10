@@ -65,7 +65,7 @@ export function parseMarkdownToBlocks(markdown = '', noteMeta = null) {
     const blockId = noteMeta?.blockOrder?.[index] ?? makeBlockId()
     const styleRef = styleMap[blockId]
     const parsedType = blockTypeFromMarkdown(chunk)
-    const type = styleRef?.blockType === 'raw_markdown' ? parsedType : styleRef?.blockType ?? parsedType
+    const type = styleRef?.blockType ?? parsedType
     const fallbackFontToken =
       type === 'heading'
         ? theme.heading_font_token

@@ -91,7 +91,16 @@
           headers: authHeaders(),
         })
         const statusData = await statusRes.json().catch(() => ({}))
-        if (!statusRes.ok) return
+        if (!statusRes.ok) {
+          if (statusRes.status === 404) {
+            stopCodexPolling()
+            codexFlowId = ''
+            persistCodexFlowId('')
+            setCodexDebug({ last_result: 'flow_not_found_reset' })
+            geminiError = 'OAuth flow expired. Start OAuth again.'
+          }
+          return
+        }
         if (statusData.status === 'completed') {
           stopCodexPolling()
           setCodexDebug({ last_result: 'completed' })
@@ -131,12 +140,25 @@
       if (!flowId) return
     }
     const activeFlowId = codexFlowId
-    const res = await fetch(apiUrl(`/admin/llm/openai-codex/oauth/flows/${encodeURIComponent(activeFlowId)}/submit`), {
+    let res = await fetch(apiUrl(`/admin/llm/openai-codex/oauth/flows/${encodeURIComponent(activeFlowId)}/submit`), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', ...authHeaders() },
       body: JSON.stringify({ manual_code_or_redirect_url: value }),
     })
-    const data = await res.json().catch(() => ({}))
+    let data = await res.json().catch(() => ({}))
+    if (res.status === 404) {
+      setCodexDebug({ last_result: 'submit_flow_not_found_retry' })
+      codexFlowId = ''
+      persistCodexFlowId('')
+      const retryFlowId = await startCodexOAuthFlow(false)
+      if (!retryFlowId) return
+      res = await fetch(apiUrl(`/admin/llm/openai-codex/oauth/flows/${encodeURIComponent(retryFlowId)}/submit`), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...authHeaders() },
+        body: JSON.stringify({ manual_code_or_redirect_url: value }),
+      })
+      data = await res.json().catch(() => ({}))
+    }
     if (!res.ok) {
       geminiError = typeof data?.detail === 'string' ? data.detail : 'Failed to submit OAuth redirect/code.'
       return
@@ -186,6 +208,299 @@
   }
   let loadedForToken = ''
   let lastProvider = 'gemini'
+  let routeSearch = ''
+  let selectedFeatureCode = ''
+  let routeParentCode = ''
+  let routeValues = {
+    display_name: '',
+    provider: 'gemini',
+    model_code: '',
+    key_alias: '',
+    temperature: '',
+    max_output_tokens: '',
+    cost_budget_daily_usd: '',
+    enabled: true,
+    notes: '',
+  }
+  let routeOverrides = {
+    display_name: false,
+    provider: false,
+    model_code: false,
+    key_alias: false,
+    temperature: false,
+    max_output_tokens: false,
+    cost_budget_daily_usd: false,
+    enabled: false,
+    notes: false,
+    fallback_chain: false,
+  }
+  let routeFallbackChain = []
+  let routeCustomJson = '{}'
+
+  const ROUTE_FIELDS = [
+    'display_name',
+    'provider',
+    'model_code',
+    'key_alias',
+    'temperature',
+    'max_output_tokens',
+    'cost_budget_daily_usd',
+    'enabled',
+    'notes',
+  ]
+  const ROUTE_DEFAULTS = {
+    display_name: '',
+    provider: 'gemini',
+    model_code: '',
+    key_alias: '',
+    temperature: '',
+    max_output_tokens: '',
+    cost_budget_daily_usd: '',
+    enabled: true,
+    notes: '',
+    fallback_chain: [],
+  }
+
+  function toStr(v) {
+    if (v === null || v === undefined) return ''
+    return String(v)
+  }
+
+  function parseRouteMeta(notes) {
+    const base = { text: '', inherits_from: '', overrides: {}, fallback_chain: [], custom: {} }
+    if (!notes || typeof notes !== 'string') return base
+    try {
+      const parsed = JSON.parse(notes)
+      if (parsed && typeof parsed === 'object') {
+        return {
+          text: toStr(parsed.text),
+          inherits_from: toStr(parsed.inherits_from),
+          overrides: parsed.overrides && typeof parsed.overrides === 'object' ? parsed.overrides : {},
+          fallback_chain: Array.isArray(parsed.fallback_chain) ? parsed.fallback_chain : [],
+          custom: parsed.custom && typeof parsed.custom === 'object' ? parsed.custom : {},
+        }
+      }
+    } catch {
+      // plain text notes
+    }
+    return { ...base, text: notes }
+  }
+
+  function getRouteByCode(code) {
+    return featureRoutes.find((x) => x.feature_code === code) ?? null
+  }
+
+  function inferParentCode(code) {
+    if (!code || !code.includes('.')) return ''
+    const parts = code.split('.')
+    while (parts.length > 1) {
+      parts.pop()
+      const candidate = parts.join('.')
+      if (getRouteByCode(candidate)) return candidate
+    }
+    return ''
+  }
+
+  function getParentCode(code, route, meta) {
+    const explicit = toStr(meta?.inherits_from).trim()
+    if (explicit && explicit !== code) return explicit
+    return inferParentCode(code)
+  }
+
+  function normalizeFallbackChain(route, meta) {
+    if (Array.isArray(meta.fallback_chain) && meta.fallback_chain.length > 0) {
+      return meta.fallback_chain
+        .map((x) => ({
+          provider: toStr(x?.provider).trim(),
+          model_code: toStr(x?.model_code).trim(),
+          on: Array.isArray(x?.on) ? x.on.map((v) => toStr(v)).filter(Boolean) : [],
+          enabled: x?.enabled === false ? false : true,
+        }))
+        .filter((x) => x.provider && x.model_code)
+    }
+    if (route?.fallback_provider && route?.fallback_model_code) {
+      return [{ provider: route.fallback_provider, model_code: route.fallback_model_code, on: ['any_error'], enabled: true }]
+    }
+    return []
+  }
+
+  function buildInheritanceChain(code) {
+    const seen = new Set()
+    const out = []
+    let cur = code
+    while (cur && !seen.has(cur)) {
+      seen.add(cur)
+      out.unshift(cur)
+      const route = getRouteByCode(cur)
+      const meta = parseRouteMeta(route?.notes)
+      cur = getParentCode(cur, route, meta)
+    }
+    return out
+  }
+
+  function computeEffectiveConfig(code) {
+    const values = { ...ROUTE_DEFAULTS }
+    const sources = {}
+    const chain = buildInheritanceChain(code)
+    for (const nodeCode of chain) {
+      const route = getRouteByCode(nodeCode)
+      if (!route) continue
+      const meta = parseRouteMeta(route.notes)
+      for (const field of ROUTE_FIELDS) {
+        const isEnabled = meta.overrides?.[field] === undefined ? true : Boolean(meta.overrides?.[field])
+        if (!isEnabled) continue
+        if (field === 'enabled') {
+          values.enabled = Boolean(route.enabled)
+        } else if (field === 'notes') {
+          values.notes = toStr(meta.text || route.notes)
+        } else if (route[field] !== null && route[field] !== undefined && toStr(route[field]) !== '') {
+          values[field] = toStr(route[field])
+        }
+        sources[field] = nodeCode
+      }
+      const fallbackOverride = meta.overrides?.fallback_chain === undefined ? true : Boolean(meta.overrides?.fallback_chain)
+      if (fallbackOverride) {
+        values.fallback_chain = normalizeFallbackChain(route, meta)
+        sources.fallback_chain = nodeCode
+      }
+    }
+    return { values, sources, chain }
+  }
+
+  function listRouteTreeNodes() {
+    const all = new Set()
+    for (const r of featureRoutes) {
+      const parts = r.feature_code.split('.')
+      let cur = ''
+      for (const p of parts) {
+        cur = cur ? `${cur}.${p}` : p
+        all.add(cur)
+      }
+    }
+    const q = routeSearch.trim().toLowerCase()
+    return Array.from(all)
+      .sort()
+      .filter((code) => (q ? code.toLowerCase().includes(q) : true))
+      .map((code) => {
+        const route = getRouteByCode(code)
+        const meta = parseRouteMeta(route?.notes)
+        const hasOverride = route ? Object.values(meta.overrides || {}).some(Boolean) || !route.feature_code.includes('.') : false
+        return {
+          code,
+          label: code.split('.').pop() || code,
+          depth: code.split('.').length - 1,
+          has_route: Boolean(route),
+          has_override: hasOverride,
+          disabled: route ? !route.enabled : false,
+        }
+      })
+  }
+
+  function selectFeatureNode(code) {
+    selectedFeatureCode = code
+    const route = getRouteByCode(code)
+    const meta = parseRouteMeta(route?.notes)
+    const effective = computeEffectiveConfig(code)
+    routeParentCode = getParentCode(code, route, meta)
+    for (const field of ROUTE_FIELDS) {
+      const ov = route ? (meta.overrides?.[field] === undefined ? true : Boolean(meta.overrides?.[field])) : false
+      routeOverrides[field] = ov
+      if (field === 'enabled') {
+        routeValues.enabled = ov ? Boolean(route?.enabled) : Boolean(effective.values.enabled)
+      } else if (field === 'notes') {
+        routeValues.notes = ov ? toStr(meta.text) : toStr(effective.values.notes)
+      } else {
+        routeValues[field] = ov ? toStr(route?.[field]) : toStr(effective.values[field])
+      }
+    }
+    const fallbackOv = route ? (meta.overrides?.fallback_chain === undefined ? true : Boolean(meta.overrides?.fallback_chain)) : false
+    routeOverrides.fallback_chain = fallbackOv
+    routeFallbackChain = fallbackOv
+      ? normalizeFallbackChain(route, meta)
+      : (Array.isArray(effective.values.fallback_chain) ? effective.values.fallback_chain : [])
+    routeCustomJson = JSON.stringify(meta.custom || {}, null, 2)
+  }
+
+  function toggleRouteOverride(field, checked) {
+    routeOverrides[field] = checked
+    if (!selectedFeatureCode) return
+    const effective = computeEffectiveConfig(selectedFeatureCode)
+    if (!checked) {
+      if (field === 'enabled') routeValues.enabled = Boolean(effective.values.enabled)
+      else if (field === 'notes') routeValues.notes = toStr(effective.values.notes)
+      else routeValues[field] = toStr(effective.values[field])
+    }
+  }
+
+  function addFallbackItem() {
+    routeFallbackChain = [...routeFallbackChain, { provider: '', model_code: '', on: ['any_error'], enabled: true }]
+    routeOverrides.fallback_chain = true
+  }
+
+  function removeFallbackItem(idx) {
+    routeFallbackChain = routeFallbackChain.filter((_, i) => i !== idx)
+  }
+
+  async function saveSelectedRouteConfig() {
+    if (!selectedFeatureCode) {
+      geminiError = 'Select a feature node first.'
+      return
+    }
+    const effective = computeEffectiveConfig(selectedFeatureCode)
+    let custom = {}
+    try {
+      custom = JSON.parse(routeCustomJson || '{}')
+    } catch {
+      geminiError = 'Custom JSON is invalid.'
+      return
+    }
+    const fallbackChain = (routeFallbackChain || [])
+      .map((x) => ({
+        provider: toStr(x.provider).trim(),
+        model_code: toStr(x.model_code).trim(),
+        on: Array.isArray(x.on) ? x.on : [toStr(x.on || 'any_error')],
+        enabled: x.enabled === false ? false : true,
+      }))
+      .filter((x) => x.provider && x.model_code)
+    const firstFallback = routeOverrides.fallback_chain && fallbackChain.length > 0 ? fallbackChain[0] : null
+    const payload = {
+      feature_code: selectedFeatureCode,
+      display_name: routeOverrides.display_name ? (routeValues.display_name || null) : (effective.values.display_name || null),
+      provider: (routeOverrides.provider ? routeValues.provider : effective.values.provider) || 'gemini',
+      model_code: (routeOverrides.model_code ? routeValues.model_code : effective.values.model_code) || '',
+      key_alias: routeOverrides.key_alias ? (routeValues.key_alias || null) : (effective.values.key_alias || null),
+      fallback_provider: firstFallback?.provider || null,
+      fallback_model_code: firstFallback?.model_code || null,
+      temperature: routeOverrides.temperature ? (routeValues.temperature === '' ? null : Number(routeValues.temperature)) : (effective.values.temperature === '' ? null : Number(effective.values.temperature)),
+      max_output_tokens: routeOverrides.max_output_tokens ? (routeValues.max_output_tokens === '' ? null : Number(routeValues.max_output_tokens)) : (effective.values.max_output_tokens === '' ? null : Number(effective.values.max_output_tokens)),
+      cost_budget_daily_usd: routeOverrides.cost_budget_daily_usd ? (routeValues.cost_budget_daily_usd === '' ? null : Number(routeValues.cost_budget_daily_usd)) : (effective.values.cost_budget_daily_usd === '' ? null : Number(effective.values.cost_budget_daily_usd)),
+      enabled: routeOverrides.enabled ? Boolean(routeValues.enabled) : Boolean(effective.values.enabled),
+      notes: JSON.stringify({
+        text: routeOverrides.notes ? routeValues.notes : effective.values.notes,
+        inherits_from: routeParentCode || null,
+        overrides: routeOverrides,
+        fallback_chain: routeOverrides.fallback_chain ? fallbackChain : [],
+        custom,
+      }),
+    }
+    if (!payload.model_code) {
+      geminiError = 'Effective model_code is required.'
+      return
+    }
+    const res = await fetch(apiUrl('/admin/llm/feature-routes'), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...authHeaders() },
+      body: JSON.stringify(payload),
+    })
+    if (!res.ok) return
+    await loadAdminData()
+    selectFeatureNode(selectedFeatureCode)
+  }
+
+  async function clearSelectedRouteOverrides() {
+    for (const key of Object.keys(routeOverrides)) routeOverrides[key] = false
+    await saveSelectedRouteConfig()
+  }
 
   function inferStrategy(provider, authMode) {
     if (provider === 'openai-codex') {

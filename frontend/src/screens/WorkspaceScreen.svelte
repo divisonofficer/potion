@@ -24,42 +24,12 @@
 
   let history = []
   let assets = []
-  let taskType = 'summarize'
+  let taskType = 'add'
   let taskInput = ''
   let lastTask = null
 
   export let me = null
   export let onLogout = async () => {}
-
-  function inferMarkdownEditingState(currentType, text = '') {
-    const trimmed = text.trimStart()
-    const heading = trimmed.match(/^(#{1,3})\s+(.*)$/)
-    if (currentType === 'paragraph' && heading) {
-      return { type: 'heading', text: heading[2] }
-    }
-
-    const callout = trimmed.match(/^>\s+(.*)$/)
-    if (currentType === 'paragraph' && callout) {
-      return { type: 'callout', text: callout[1] }
-    }
-
-    const bullet = trimmed.match(/^[-*+]\s+(.*)$/)
-    if (currentType === 'paragraph' && bullet) {
-      return { type: 'bullet', text: bullet[1] }
-    }
-
-    const toggle = trimmed.match(/^>\s*\[\+\]\s*(.*)$/)
-    if (currentType === 'paragraph' && toggle) {
-      return { type: 'toggle', text: toggle[1] }
-    }
-
-    const math = trimmed.match(/^\$\$\s*(.*)\s*\$\$$/)
-    if (currentType === 'paragraph' && math) {
-      return { type: 'math', text: math[1] }
-    }
-
-    return { type: currentType, text }
-  }
 
   async function loadNotes() {
     const res = await fetch(apiUrl('/notes'))
@@ -134,16 +104,7 @@
   }
 
   function updateBlock(blockId, patch) {
-    blocks = blocks.map((block) => {
-      if (block.id !== blockId) return block
-      const next = { ...block, ...patch }
-      if (typeof patch.text === 'string') {
-        const interpreted = inferMarkdownEditingState(block.type, patch.text)
-        next.type = interpreted.type
-        next.text = interpreted.text
-      }
-      return next
-    })
+    blocks = blocks.map((block) => (block.id === blockId ? { ...block, ...patch } : block))
     markdownDraft = serializeBlocksToMarkdown(blocks)
   }
 
