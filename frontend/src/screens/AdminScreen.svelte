@@ -3,6 +3,33 @@
 
   const API_BASE = (import.meta.env.VITE_API_BASE ?? '').replace(/\/$/, '')
   const apiUrl = (path) => `${API_BASE}${path}`
+  const CODEX_OAUTH_LOGIN_URL = import.meta.env.VITE_CODEX_OAUTH_LOGIN_URL ?? 'https://chatgpt.com/auth/login'
+  const STRATEGY_PROVIDER_OPTIONS = [
+    { value: 'google', label: 'Google' },
+    { value: 'openai', label: 'OpenAI' },
+    { value: 'anthropic', label: 'Anthropic' },
+    { value: 'meta', label: 'Meta' },
+  ]
+  const STRATEGY_MODE_OPTIONS = {
+    google: [
+      { value: 'vertex', label: 'Vertex AI' },
+      { value: 'gemini', label: 'Gemini API' },
+    ],
+    openai: [
+      { value: 'codex', label: 'Codex' },
+      { value: 'api', label: 'OpenAI API' },
+    ],
+    anthropic: [{ value: 'claude', label: 'Claude' }],
+    meta: [{ value: 'llama', label: 'Llama' }],
+  }
+  const STRATEGY_AUTH_OPTIONS = {
+    vertex: [{ value: 'vertex_service_account', label: 'Service Account JSON' }],
+    gemini: [{ value: 'api_key', label: 'API Key' }],
+    codex: [{ value: 'oauth_token', label: 'ChatGPT OAuth' }],
+    api: [{ value: 'api_key', label: 'API Key' }],
+    claude: [{ value: 'api_key', label: 'API Key' }],
+    llama: [{ value: 'api_key', label: 'API Key' }],
+  }
 
   export let token = ''
   export let me = null
@@ -16,11 +43,113 @@
   let models = []
   let featureRoutes = []
   let geminiCatalog = []
+  let modelCatalogCodes = []
   let geminiMessage = ''
   let geminiError = ''
   let validatingGemini = false
   let selectedSavedAlias = ''
   let loadedCatalogAlias = ''
+  let codexFlowId = ''
+  let codexPolling = null
+  let codexManualInput = ''
+  const CODEX_FLOW_STORAGE_KEY = 'potion_codex_oauth_flow_id'
+  let codexDebug = {
+    click_count: 0,
+    last_clicked_at: '',
+    last_url: '',
+    last_result: '',
+    last_error: '',
+    popup_blocked: false,
+  }
+
+  function setCodexDebug(patch) {
+    codexDebug = { ...codexDebug, ...patch }
+  }
+
+  function stopCodexPolling() {
+    if (codexPolling) {
+      clearInterval(codexPolling)
+      codexPolling = null
+    }
+  }
+
+  function persistCodexFlowId(flowId) {
+    try {
+      if (flowId) localStorage.setItem(CODEX_FLOW_STORAGE_KEY, flowId)
+      else localStorage.removeItem(CODEX_FLOW_STORAGE_KEY)
+    } catch {
+      // ignore storage errors
+    }
+  }
+
+  function startCodexFlowPolling(flowId) {
+    if (!flowId) return
+    stopCodexPolling()
+    codexPolling = setInterval(async () => {
+      try {
+        const statusRes = await fetch(apiUrl(`/admin/llm/openai-codex/oauth/flows/${encodeURIComponent(flowId)}`), {
+          headers: authHeaders(),
+        })
+        const statusData = await statusRes.json().catch(() => ({}))
+        if (!statusRes.ok) return
+        if (statusData.status === 'completed') {
+          stopCodexPolling()
+          setCodexDebug({ last_result: 'completed' })
+          geminiMessage = 'Codex OAuth connected and saved.'
+          codexFlowId = ''
+          persistCodexFlowId('')
+          await loadAdminData()
+        } else if (statusData.status === 'failed') {
+          stopCodexPolling()
+          const errMsg = statusData.error_message || 'OAuth flow failed.'
+          setCodexDebug({ last_result: 'failed', last_error: errMsg })
+          geminiError = `Codex OAuth failed: ${errMsg}`
+          codexFlowId = ''
+          persistCodexFlowId('')
+        }
+      } catch {
+        // keep polling silently
+      }
+    }, 1500)
+  }
+
+  async function submitCodexManualInput() {
+    geminiError = ''
+    geminiMessage = ''
+    if (!keyInput.key_alias.trim()) {
+      geminiError = 'Set profile alias before submitting redirect/code.'
+      return
+    }
+    const value = codexManualInput.trim()
+    if (!value) {
+      geminiError = 'Paste redirect URL or authorization code first.'
+      return
+    }
+    if (!codexFlowId) {
+      setCodexDebug({ last_result: 'submit_autostart_flow' })
+      const flowId = await startCodexOAuthFlow(false)
+      if (!flowId) return
+    }
+    const activeFlowId = codexFlowId
+    const res = await fetch(apiUrl(`/admin/llm/openai-codex/oauth/flows/${encodeURIComponent(activeFlowId)}/submit`), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...authHeaders() },
+      body: JSON.stringify({ manual_code_or_redirect_url: value }),
+    })
+    const data = await res.json().catch(() => ({}))
+    if (!res.ok) {
+      geminiError = typeof data?.detail === 'string' ? data.detail : 'Failed to submit OAuth redirect/code.'
+      return
+    }
+    codexManualInput = ''
+    geminiMessage = 'Manual redirect/code submitted. Waiting for completion...'
+    setCodexDebug({ last_result: 'manual_submitted' })
+  }
+  let authStrategy = {
+    provider_family: 'google',
+    mode: 'vertex',
+    auth_method: 'vertex_service_account',
+  }
 
   let newUser = { email: '', display_name: '', role: 'guest', status: 'invited', password: '', whitelisted: true }
   let whitelistInput = { email: '', role_hint: 'user', enabled: true, notes: '' }
@@ -32,6 +161,10 @@
     service_account_json: '',
     project_id: '',
     location: 'us-central1',
+    account_email: '',
+    scopes_csv: '',
+    transport: 'chatgpt_codex',
+    base_url: 'https://chatgpt.com/backend-api',
     default_model_code: '',
     enabled: true,
     is_primary: false,
@@ -52,6 +185,112 @@
     notes: '',
   }
   let loadedForToken = ''
+  let lastProvider = 'gemini'
+
+  function inferStrategy(provider, authMode) {
+    if (provider === 'openai-codex') {
+      return { provider_family: 'openai', mode: 'codex', auth_method: 'oauth_token' }
+    }
+    if (provider === 'gemini' && authMode === 'vertex_service_account') {
+      return { provider_family: 'google', mode: 'vertex', auth_method: 'vertex_service_account' }
+    }
+    if (provider === 'gemini') {
+      return { provider_family: 'google', mode: 'gemini', auth_method: 'api_key' }
+    }
+    if (provider === 'claude') {
+      return { provider_family: 'anthropic', mode: 'claude', auth_method: 'api_key' }
+    }
+    if (provider === 'llama' || provider === 'lamma') {
+      return { provider_family: 'meta', mode: 'llama', auth_method: 'api_key' }
+    }
+    return { provider_family: 'openai', mode: 'api', auth_method: 'api_key' }
+  }
+
+  function providerFromStrategy(strategy) {
+    if (strategy.provider_family === 'openai' && strategy.mode === 'codex') {
+      return strategy.auth_method === 'oauth_token' ? 'openai-codex' : 'gpt'
+    }
+    if (strategy.provider_family === 'openai' && strategy.mode === 'api') return 'gpt'
+    if (strategy.provider_family === 'google') return 'gemini'
+    if (strategy.provider_family === 'anthropic') return 'claude'
+    if (strategy.provider_family === 'meta') return 'llama'
+    return 'gemini'
+  }
+
+  function getModeOptions(family) {
+    return STRATEGY_MODE_OPTIONS[family] ?? []
+  }
+
+  function getAuthOptions(mode) {
+    return STRATEGY_AUTH_OPTIONS[mode] ?? [{ value: 'api_key', label: 'API Key' }]
+  }
+
+  function applyStrategyToKeyInput() {
+    const nextProvider = providerFromStrategy(authStrategy)
+    keyInput.provider = nextProvider
+    keyInput.auth_mode = authStrategy.auth_method
+    modelInput.provider = nextProvider
+    featureInput.provider = nextProvider
+    if (nextProvider === 'openai-codex') {
+      if (!keyInput.transport || keyInput.transport === 'openai_responses') {
+        keyInput.transport = 'chatgpt_codex'
+      }
+      if (!keyInput.base_url || keyInput.base_url === 'https://api.openai.com/v1') {
+        keyInput.base_url = 'https://chatgpt.com/backend-api'
+      }
+    }
+  }
+
+  function onProviderFamilyChange() {
+    const modes = getModeOptions(authStrategy.provider_family)
+    authStrategy.mode = modes[0]?.value ?? 'api'
+    const methods = getAuthOptions(authStrategy.mode)
+    authStrategy.auth_method = methods[0]?.value ?? 'api_key'
+    applyStrategyToKeyInput()
+  }
+
+  function onProviderModeChange() {
+    const methods = getAuthOptions(authStrategy.mode)
+    authStrategy.auth_method = methods[0]?.value ?? 'api_key'
+    applyStrategyToKeyInput()
+  }
+
+  function onAuthMethodChange() {
+    applyStrategyToKeyInput()
+  }
+
+  function listProfilesByCurrentProvider() {
+    return providerKeys.filter((x) => x.provider === keyInput.provider)
+  }
+
+  function currentSavedProfile() {
+    return providerKeys.find((x) => x.provider === keyInput.provider && x.key_alias === selectedSavedAlias) ?? null
+  }
+
+  function getConnectionBadge(profile) {
+    if (!profile) return { label: 'Not connected', cls: 'warn' }
+    if (!profile.enabled) return { label: 'Disabled', cls: 'warn' }
+    if (!selectedSavedAlias) return { label: 'Saved', cls: 'warn' }
+    if (geminiError) return { label: 'Validation failed', cls: 'warn' }
+    if (geminiMessage) return { label: 'Connected', cls: 'ok' }
+    return { label: 'Saved, unverified', cls: 'warn' }
+  }
+
+  function getPolicySummary() {
+    const isCodexOAuth =
+      (authStrategy.provider_family === 'openai' && authStrategy.mode === 'codex' && authStrategy.auth_method === 'oauth_token') ||
+      (keyInput.provider === 'openai-codex' && keyInput.auth_mode === 'oauth_token')
+    if (isCodexOAuth) {
+      return {
+        title: 'Policy source: ChatGPT Workspace',
+        lines: ['RBAC: Workspace policy applies', 'Retention: Workspace retention applies', 'Billing: ChatGPT plan / workspace access'],
+      }
+    }
+    return {
+      title: 'Policy source: API Organization',
+      lines: ['RBAC: App role policy applies', 'Retention: API data policy applies', 'Billing: Usage-based API billing'],
+    }
+  }
 
   function authHeaders() {
     return token ? { Authorization: `Bearer ${token}` } : {}
@@ -82,10 +321,7 @@
     geminiError = ''
     geminiMessage = ''
     geminiCatalog = []
-    if (keyInput.provider !== 'gemini') {
-      geminiError = 'Provider must be gemini.'
-      return
-    }
+    if (keyInput.provider !== 'gemini') return
     const payload = {
       auth_mode: keyInput.auth_mode,
       api_key: keyInput.api_key || null,
@@ -119,6 +355,7 @@
         return
       }
       geminiCatalog = data.models ?? []
+      modelCatalogCodes = geminiCatalog.map((x) => x.model_code)
       geminiMessage = data.message ?? `Loaded ${geminiCatalog.length} models.`
       if (!keyInput.default_model_code && geminiCatalog.length > 0) {
         keyInput.default_model_code = geminiCatalog[0].model_code
@@ -140,16 +377,30 @@
     if (!silent) {
       geminiCatalog = []
     }
-    if (!selectedSavedAlias) {
-      if (!silent) geminiError = 'Choose saved gemini key alias first.'
+    if (!['gemini', 'openai-codex'].includes(keyInput.provider)) {
+      if (!silent) {
+        geminiMessage = ''
+        geminiError = `Model loading from saved key is not implemented for provider \`${keyInput.provider}\` yet.`
+      }
       return
     }
+    const aliases = listProfilesByCurrentProvider().map((x) => x.key_alias)
+    const activeAlias = selectedSavedAlias || keyInput.key_alias?.trim() || aliases[0] || ''
+    if (!activeAlias) {
+      if (!silent) geminiError = `Choose saved ${keyInput.provider} key alias first.`
+      return
+    }
+    selectedSavedAlias = activeAlias
     validatingGemini = true
     try {
-      const res = await fetch(apiUrl('/admin/llm/gemini/models-from-saved-key'), {
+      const path =
+        keyInput.provider === 'openai-codex'
+          ? '/admin/llm/openai-codex/models-from-saved-key'
+          : '/admin/llm/gemini/models-from-saved-key'
+      const res = await fetch(apiUrl(path), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', ...authHeaders() },
-        body: JSON.stringify({ provider: 'gemini', key_alias: selectedSavedAlias }),
+        body: JSON.stringify({ provider: keyInput.provider, key_alias: activeAlias }),
       })
       const data = await res.json().catch(() => ({}))
       if (!res.ok) {
@@ -158,17 +409,17 @@
         }
         return
       }
-      geminiCatalog = data.models ?? []
-      if (!silent) {
-        geminiMessage = data.message ?? `Loaded ${geminiCatalog.length} models.`
+      if (keyInput.provider === 'openai-codex') {
+        geminiCatalog = []
+        modelCatalogCodes = data.models ?? []
+      } else {
+        geminiCatalog = data.models ?? []
+        modelCatalogCodes = geminiCatalog.map((x) => x.model_code)
       }
-      if (!keyInput.default_model_code && geminiCatalog.length > 0) {
-        keyInput.default_model_code = geminiCatalog[0].model_code
-      }
-      modelInput.provider = 'gemini'
-      if (!modelInput.model_code && geminiCatalog.length > 0) {
-        modelInput.model_code = geminiCatalog[0].model_code
-      }
+      if (!silent) geminiMessage = data.message ?? `Loaded ${modelCatalogCodes.length} models.`
+      if (!keyInput.default_model_code && modelCatalogCodes.length > 0) keyInput.default_model_code = modelCatalogCodes[0]
+      modelInput.provider = keyInput.provider
+      if (!modelInput.model_code && modelCatalogCodes.length > 0) modelInput.model_code = modelCatalogCodes[0]
     } finally {
       validatingGemini = false
     }
@@ -220,12 +471,17 @@
     await loadAdminData()
   }
 
-  async function saveProviderKey() {
+  async function saveProviderKey(setActive = false) {
     geminiError = ''
+    const payload = {
+      ...keyInput,
+      default_model_code: typeof keyInput.default_model_code === 'string' ? keyInput.default_model_code : String(keyInput.default_model_code ?? ''),
+      is_primary: setActive ? true : keyInput.is_primary,
+    }
     const res = await fetch(apiUrl('/admin/llm/provider-keys'), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', ...authHeaders() },
-      body: JSON.stringify(keyInput),
+      body: JSON.stringify(payload),
     })
     const data = await res.json().catch(() => ({}))
     if (!res.ok) {
@@ -233,18 +489,112 @@
       return
     }
     keyInput = {
-      provider: 'gemini',
+      provider: keyInput.provider,
       key_alias: '',
-      auth_mode: 'vertex_service_account',
+      auth_mode: keyInput.provider === 'openai-codex' ? 'oauth_token' : 'vertex_service_account',
       api_key: '',
       service_account_json: '',
       project_id: '',
       location: 'us-central1',
+      account_email: '',
+      scopes_csv: '',
+      transport: 'openai_responses',
+      base_url: 'https://api.openai.com/v1',
       default_model_code: '',
       enabled: true,
       is_primary: false,
     }
     await loadAdminData()
+  }
+
+  function loadProviderKeyForEdit(profile) {
+    if (!profile) return
+    keyInput.provider = profile.provider
+    keyInput.key_alias = profile.key_alias
+    keyInput.auth_mode = profile.auth_mode
+    keyInput.project_id = profile.project_id || ''
+    keyInput.location = profile.location || 'us-central1'
+    keyInput.account_email = profile.account_email || ''
+    keyInput.transport = profile.transport || keyInput.transport
+    keyInput.default_model_code = profile.default_model_code || ''
+    keyInput.enabled = profile.enabled
+    keyInput.is_primary = profile.is_primary
+    keyInput.api_key = ''
+    keyInput.service_account_json = ''
+    selectedSavedAlias = profile.key_alias
+    authStrategy = inferStrategy(profile.provider, profile.auth_mode)
+    geminiMessage = 'Profile loaded for edit. Secret values are hidden; enter a new key/token only if rotating.'
+  }
+
+  async function deleteProviderKey(profile) {
+    if (!profile) return
+    const res = await fetch(
+      apiUrl(`/admin/llm/provider-keys/${encodeURIComponent(profile.provider)}/${encodeURIComponent(profile.key_alias)}`),
+      {
+        method: 'DELETE',
+        headers: authHeaders(),
+      },
+    )
+    if (!res.ok) return
+    if (selectedSavedAlias === profile.key_alias && keyInput.provider === profile.provider) {
+      selectedSavedAlias = ''
+    }
+    await loadAdminData()
+  }
+
+  async function patchProviderKeyMeta(profile) {
+    if (!profile) return
+    const payload = {
+      new_key_alias: keyInput.key_alias || profile.key_alias,
+      enabled: keyInput.enabled,
+      is_primary: keyInput.is_primary,
+      default_model_code: keyInput.default_model_code || null,
+      project_id: keyInput.project_id || null,
+      location: keyInput.location || null,
+      account_email: keyInput.account_email || null,
+      scopes_csv: keyInput.scopes_csv || null,
+      transport: keyInput.transport || null,
+      base_url: keyInput.base_url || null,
+    }
+    const res = await fetch(
+      apiUrl(`/admin/llm/provider-keys/${encodeURIComponent(profile.provider)}/${encodeURIComponent(profile.key_alias)}`),
+      {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json', ...authHeaders() },
+        body: JSON.stringify(payload),
+      },
+    )
+    const data = await res.json().catch(() => ({}))
+    if (!res.ok) {
+      geminiError = typeof data?.detail === 'string' ? data.detail : 'Failed to update profile metadata.'
+      return
+    }
+    selectedSavedAlias = payload.new_key_alias
+    await loadAdminData()
+  }
+
+  async function testSavedProfile(profile) {
+    if (!profile) return
+    keyInput.provider = profile.provider
+    selectedSavedAlias = profile.key_alias
+    await loadGeminiFromSavedKey()
+  }
+
+  async function testProviderConnection() {
+    if (keyInput.provider === 'gemini') {
+      await validateGeminiKey()
+      return
+    }
+    if (keyInput.provider === 'openai-codex') {
+      await loadGeminiFromSavedKey()
+      return
+    }
+    geminiMessage = ''
+    geminiError = `Test endpoint is not implemented for provider \`${keyInput.provider}\` yet. Save first and validate during runtime request.`
+  }
+
+  function canLoadModelsFromSavedKey() {
+    return ['gemini', 'openai-codex'].includes(keyInput.provider)
   }
 
   async function saveModel() {
@@ -315,7 +665,7 @@
 
   function pickGeminiModel(modelCode) {
     keyInput.default_model_code = modelCode
-    modelInput.provider = 'gemini'
+    modelInput.provider = keyInput.provider
     modelInput.model_code = modelCode
     featureInput.model_code = modelCode
   }
@@ -327,10 +677,91 @@
     return String(value)
   }
 
+  async function startCodexOAuthFlow(openPopup) {
+    try {
+      const startRes = await fetch(apiUrl('/admin/llm/openai-codex/oauth/start'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...authHeaders() },
+        body: JSON.stringify({
+          key_alias: keyInput.key_alias.trim(),
+          account_email: keyInput.account_email || null,
+          scopes_csv: keyInput.scopes_csv || null,
+          transport: keyInput.transport || 'chatgpt_codex',
+          base_url: keyInput.base_url || 'https://api.openai.com/v1',
+          is_primary: keyInput.is_primary,
+        }),
+      })
+      const startData = await startRes.json().catch(() => ({}))
+      if (!startRes.ok) {
+        const msg = typeof startData?.detail === 'string' ? startData.detail : 'OAuth start failed.'
+        setCodexDebug({ last_result: 'start_failed', last_error: msg })
+        geminiError = msg
+        return ''
+      }
+      const loginUrl = startData.authorize_url
+      codexFlowId = startData.flow_id
+      persistCodexFlowId(codexFlowId)
+      setCodexDebug({ last_result: 'start_ok', last_url: loginUrl })
+      if (openPopup) {
+        const popup = window.open(loginUrl, '_blank', 'noopener,noreferrer,width=640,height=800')
+        if (!popup) {
+          setCodexDebug({ popup_blocked: true, last_result: 'popup_blocked' })
+          geminiError = 'Popup was blocked. Click "Open OAuth URL in new tab (debug)" and complete login there.'
+        } else {
+          popup.focus()
+          setCodexDebug({ last_result: 'popup_opened' })
+        }
+      }
+      startCodexFlowPolling(codexFlowId)
+      return codexFlowId
+    } catch (err) {
+      const errMsg = err?.message || String(err)
+      setCodexDebug({ last_result: 'exception', last_error: errMsg })
+      geminiError = `Codex OAuth open failed: ${errMsg}`
+      return ''
+    }
+  }
+
+  async function openCodexLogin() {
+    geminiError = ''
+    geminiMessage = ''
+    setCodexDebug({
+      click_count: (codexDebug.click_count || 0) + 1,
+      last_clicked_at: new Date().toISOString(),
+      last_error: '',
+      popup_blocked: false,
+      last_result: 'click_received',
+    })
+    if (!keyInput.key_alias.trim()) {
+      setCodexDebug({ last_result: 'alias_missing' })
+      geminiError = 'Set profile alias before OAuth connect.'
+      return
+    }
+    codexManualInput = ''
+    setCodexDebug({ last_result: 'start_request' })
+    await startCodexOAuthFlow(true)
+  }
+
   onMount(async () => {
     if (token && me?.role === 'admin') {
       loadedForToken = token
       await loadAdminData()
+    }
+    try {
+      const savedFlowId = localStorage.getItem(CODEX_FLOW_STORAGE_KEY) || ''
+      if (savedFlowId) {
+        codexFlowId = savedFlowId
+        setCodexDebug({ last_result: 'resumed_polling_after_reload' })
+        startCodexFlowPolling(savedFlowId)
+      }
+    } catch {
+      // ignore
+    }
+  })
+
+  onMount(() => {
+    return () => {
+      stopCodexPolling()
     }
   })
 
@@ -340,30 +771,47 @@
   }
 
   $: {
-    const geminiAliases = providerKeys.filter((x) => x.provider === 'gemini').map((x) => x.key_alias)
-    if (!selectedSavedAlias && geminiAliases.length > 0) {
-      selectedSavedAlias = geminiAliases[0]
+    const aliases = listProfilesByCurrentProvider().map((x) => x.key_alias)
+    if (!selectedSavedAlias && aliases.length > 0) {
+      selectedSavedAlias = aliases[0]
     }
-    if (selectedSavedAlias && !geminiAliases.includes(selectedSavedAlias)) {
-      selectedSavedAlias = geminiAliases[0] ?? ''
+    if (selectedSavedAlias && !aliases.includes(selectedSavedAlias)) {
+      selectedSavedAlias = aliases[0] ?? ''
     }
+  }
+
+  $: if (lastProvider !== keyInput.provider) {
+    lastProvider = keyInput.provider
+    authStrategy = inferStrategy(keyInput.provider, keyInput.auth_mode)
+    loadedCatalogAlias = ''
+    modelCatalogCodes = []
+    geminiCatalog = []
+    modelInput.provider = keyInput.provider
+    modelInput.model_code = ''
   }
 
   $: if (
     token &&
     me?.role === 'admin' &&
     selectedSavedAlias &&
-    loadedCatalogAlias !== selectedSavedAlias &&
+    loadedCatalogAlias !== `${keyInput.provider}:${selectedSavedAlias}` &&
     !validatingGemini
   ) {
-    loadedCatalogAlias = selectedSavedAlias
+    loadedCatalogAlias = `${keyInput.provider}:${selectedSavedAlias}`
     loadGeminiFromSavedKey(true)
   }
+
+  $: {
+    if (typeof keyInput.default_model_code !== 'string') {
+      keyInput.default_model_code = String(keyInput.default_model_code ?? '')
+    }
+  }
+
 </script>
 
-<div class="workspace-page">
-  <div class="workspace-window" style="grid-template-columns:1fr;">
-    <main class="workspace-main">
+<div class="workspace-page" style="overflow-y:auto;overflow-x:hidden;">
+  <div class="workspace-window" style="grid-template-columns:1fr;overflow-x:hidden;">
+    <main class="workspace-main" style="overflow:auto;overflow-x:hidden;">
       <header class="workspace-header" style="grid-template-columns:1fr auto;">
         <div class="header-title">Admin Console</div>
         <div style="display:flex;gap:8px;align-items:center;">
@@ -381,8 +829,8 @@
           <div class="auth-error">{authError}</div>
         </section>
       {:else}
-        <section class="workspace-content" style="grid-template-columns:1fr 1fr;min-height:auto;">
-          <section class="pane" style="padding:14px;">
+        <section class="workspace-content" style="grid-template-columns:minmax(0,1fr) minmax(0,1fr);min-height:auto;overflow:auto;overflow-x:hidden;align-content:start;">
+          <section class="pane" style="padding:14px;min-width:0;">
             <h3 style="margin:0 0 10px;">Users</h3>
             <div style="display:grid;grid-template-columns:1.2fr 1fr 0.7fr 0.9fr auto;gap:8px;margin-bottom:10px;">
               <input class="field" placeholder="email" bind:value={newUser.email} />
@@ -421,47 +869,156 @@
             </div>
           </section>
 
-          <section class="pane" style="padding:14px;">
-            <h3 style="margin:0 0 10px;">LLM Provider + Models</h3>
-            <div style="display:grid;grid-template-columns:0.7fr 0.9fr 1fr auto auto;gap:8px;margin-bottom:8px;">
-              <select class="field" bind:value={keyInput.provider}><option>gemini</option><option>gpt</option><option>claude</option><option>llama</option><option>lamma</option></select>
-              <input class="field" placeholder="key alias" bind:value={keyInput.key_alias} />
-              <input class="field" placeholder="default model" bind:value={keyInput.default_model_code} />
-              <button class="ghost-btn focusable" type="button" on:click={validateGeminiKey} disabled={validatingGemini}>
-                {validatingGemini ? 'Checking...' : 'Validate Key'}
-              </button>
-              <button class="btn-dark focusable" type="button" on:click={saveProviderKey}>Save Key</button>
-            </div>
-            <div style="display:grid;grid-template-columns:0.9fr 1fr 0.9fr;gap:8px;margin-bottom:6px;">
-              <select class="field" bind:value={keyInput.auth_mode}>
-                <option value="vertex_service_account">vertex_service_account</option>
-                <option value="api_key">api_key</option>
+          <section class="pane" style="padding:14px;min-width:0;">
+            <h3 style="margin:0 0 10px;">LLM Authentication Strategy</h3>
+            <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px;margin-bottom:8px;">
+              <select class="field" bind:value={authStrategy.provider_family} on:change={onProviderFamilyChange}>
+                {#each STRATEGY_PROVIDER_OPTIONS as item}
+                  <option value={item.value}>{item.label}</option>
+                {/each}
               </select>
-              <input class="field" placeholder="project id (for Vertex)" bind:value={keyInput.project_id} />
-              <input class="field" placeholder="location (us-central1)" bind:value={keyInput.location} />
+              <select class="field" bind:value={authStrategy.mode} on:change={onProviderModeChange}>
+                {#each getModeOptions(authStrategy.provider_family) as mode}
+                  <option value={mode.value}>{mode.label}</option>
+                {/each}
+              </select>
+              <select class="field" bind:value={authStrategy.auth_method} on:change={onAuthMethodChange}>
+                {#each getAuthOptions(authStrategy.mode) as auth}
+                  <option value={auth.value}>{auth.label}</option>
+                {/each}
+              </select>
             </div>
+
+            {#if authStrategy.provider_family === 'openai' && authStrategy.mode === 'codex'}
+              <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:10px;">
+                <button
+                  class={`ghost-btn focusable ${authStrategy.auth_method === 'oauth_token' ? 'active-provider' : ''}`}
+                  type="button"
+                  on:click={() => {
+                    const already = authStrategy.auth_method === 'oauth_token'
+                    authStrategy.auth_method = 'oauth_token'
+                    onAuthMethodChange()
+                    if (already) openCodexLogin()
+                  }}
+                >
+                  ChatGPT OAuth
+                </button>
+                <button class={`ghost-btn focusable ${authStrategy.auth_method === 'api_key' ? 'active-provider' : ''}`} type="button" on:click={() => { authStrategy.auth_method = 'api_key'; onAuthMethodChange() }}>
+                  API Key
+                </button>
+              </div>
+              {#if authStrategy.auth_method === 'oauth_token'}
+                <div style="display:flex;justify-content:flex-end;margin-top:-4px;margin-bottom:8px;">
+                  <button class="ghost-btn focusable" type="button" on:click={openCodexLogin}>Connect OAuth</button>
+                </div>
+              {/if}
+            {/if}
+
             <div style="display:grid;grid-template-columns:1fr auto;gap:8px;margin-bottom:8px;">
               <select class="field" bind:value={selectedSavedAlias}>
-                {#if providerKeys.filter((x) => x.provider === 'gemini').length === 0}
-                  <option value="">No saved gemini key</option>
+                {#if listProfilesByCurrentProvider().length === 0}
+                  <option value="">No saved profile for {keyInput.provider}</option>
                 {:else}
-                  {#each providerKeys.filter((x) => x.provider === 'gemini') as k}
+                  {#each listProfilesByCurrentProvider() as k}
                     <option value={k.key_alias}>{k.key_alias} ({k.auth_mode})</option>
                   {/each}
                 {/if}
               </select>
-              <button class="ghost-btn focusable" type="button" on:click={loadGeminiFromSavedKey} disabled={validatingGemini}>
-                {validatingGemini ? 'Loading...' : 'Load Models (Saved Key)'}
+              <button class="ghost-btn focusable" type="button" on:click={loadGeminiFromSavedKey} disabled={validatingGemini || !selectedSavedAlias || !canLoadModelsFromSavedKey()}>
+                {validatingGemini ? 'Loading...' : 'Load Models (Saved Profile)'}
               </button>
             </div>
-            <div class="admin-msg" style="margin-bottom:8px;">
-              Vertex 권장: <code>vertex_service_account</code> + service account JSON + project/location
+
+            <div style="display:grid;grid-template-columns:1fr auto;gap:8px;align-items:center;margin-bottom:10px;">
+              <div class="admin-msg" style="margin:0;">
+                <strong>{getPolicySummary().title}</strong><br />
+                {getPolicySummary().lines.join(' / ')}
+              </div>
+              <span class={`totp-badge ${getConnectionBadge(currentSavedProfile()).cls}`}>{getConnectionBadge(currentSavedProfile()).label}</span>
             </div>
-            {#if keyInput.auth_mode === 'vertex_service_account'}
-              <textarea class="field" rows="4" placeholder="Paste Vertex service account JSON" bind:value={keyInput.service_account_json}></textarea>
+
+            {#if authStrategy.auth_method === 'oauth_token'}
+              <div style="border:1px solid var(--border-soft);border-radius:16px;padding:10px;margin-bottom:8px;background:rgba(255,255,255,0.36);">
+                <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:8px;">
+                  <input class="field" placeholder="profile alias" bind:value={keyInput.key_alias} />
+                  <input class="field" value={currentSavedProfile()?.account_email || keyInput.account_email || 'Not connected'} readonly />
+                </div>
+                <div style="display:flex;gap:8px;justify-content:flex-end;margin-bottom:8px;">
+                  <button class="ghost-btn focusable" type="button" on:click={openCodexLogin}>Login with Codex (OAuth)</button>
+                  <button class="ghost-btn focusable" type="button" on:click={loadGeminiFromSavedKey} disabled={!selectedSavedAlias || validatingGemini || !canLoadModelsFromSavedKey()}>Revalidate</button>
+                </div>
+                <div class="admin-msg" style="margin-bottom:8px;">
+                  OAuth debug: clicks={codexDebug.click_count}, result={codexDebug.last_result || '-'}, blocked={codexDebug.popup_blocked ? 'yes' : 'no'}, at={codexDebug.last_clicked_at || '-'}
+                  <br />
+                  URL: <code>{codexDebug.last_url || CODEX_OAUTH_LOGIN_URL}</code>
+                  {#if codexFlowId}
+                    <br />
+                    flow: <code>{codexFlowId}</code>
+                  {/if}
+                  {#if codexDebug.last_error}
+                    <br />
+                    error: {codexDebug.last_error}
+                  {/if}
+                </div>
+                <a class="ghost-btn focusable" href={codexDebug.last_url || CODEX_OAUTH_LOGIN_URL} target="_blank" rel="noreferrer noopener" style="display:inline-flex;margin-bottom:8px;">
+                  Open OAuth URL in new tab (debug)
+                </a>
+                <div style="display:grid;grid-template-columns:1fr auto;gap:8px;margin-bottom:8px;">
+                  <input class="field" placeholder="Paste redirect URL or code (manual fallback)" bind:value={codexManualInput} />
+                  <button class="ghost-btn focusable" type="button" on:click={submitCodexManualInput}>Submit</button>
+                </div>
+                <textarea class="field" rows="3" placeholder="Paste OAuth access token" bind:value={keyInput.api_key}></textarea>
+                <details style="margin-top:8px;">
+                  <summary style="cursor:pointer;color:var(--text-muted);">Advanced OAuth Settings</summary>
+                  <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px;margin-top:8px;">
+                    <input class="field" placeholder="account email (optional)" bind:value={keyInput.account_email} />
+                    <input class="field" placeholder="scopes csv (optional)" bind:value={keyInput.scopes_csv} />
+                    <input class="field" placeholder="transport (chatgpt_codex/openai_responses)" bind:value={keyInput.transport} />
+                  </div>
+                  <input class="field" style="margin-top:8px;" placeholder="base url (default https://api.openai.com/v1)" bind:value={keyInput.base_url} />
+                </details>
+              </div>
+            {:else if authStrategy.provider_family === 'google' && authStrategy.auth_method === 'vertex_service_account'}
+              <div style="border:1px solid var(--border-soft);border-radius:16px;padding:10px;margin-bottom:8px;background:rgba(255,255,255,0.36);">
+                <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px;margin-bottom:8px;">
+                  <input class="field" placeholder="key alias" bind:value={keyInput.key_alias} />
+                  <input class="field" placeholder="project id (for Vertex)" bind:value={keyInput.project_id} />
+                  <input class="field" placeholder="location (us-central1)" bind:value={keyInput.location} />
+                </div>
+                <textarea class="field" rows="4" placeholder="Paste Vertex service account JSON" bind:value={keyInput.service_account_json}></textarea>
+              </div>
             {:else}
-              <input class="field" placeholder="api key" bind:value={keyInput.api_key} />
+              <div style="border:1px solid var(--border-soft);border-radius:16px;padding:10px;margin-bottom:8px;background:rgba(255,255,255,0.36);">
+                <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px;margin-bottom:8px;">
+                  <input class="field" placeholder="key alias" bind:value={keyInput.key_alias} />
+                  <input class="field" placeholder="default model" bind:value={keyInput.default_model_code} />
+                  <input class="field" placeholder="base url (optional)" bind:value={keyInput.base_url} />
+                </div>
+                <input class="field" placeholder="api key" bind:value={keyInput.api_key} />
+              </div>
             {/if}
+
+            <div style="display:flex;gap:8px;justify-content:flex-end;margin-bottom:8px;">
+              <button class="ghost-btn focusable" type="button" on:click={testProviderConnection} disabled={validatingGemini}>
+                {validatingGemini ? 'Testing...' : 'Test Connection'}
+              </button>
+              <button class="ghost-btn focusable" type="button" on:click={() => patchProviderKeyMeta(currentSavedProfile())} disabled={!currentSavedProfile()}>
+                Update Saved Profile
+              </button>
+              <button class="ghost-btn focusable" type="button" on:click={() => saveProviderKey(false)}>Save Configuration</button>
+              <button class="btn-dark focusable" type="button" on:click={() => saveProviderKey(true)}>Save & Set Active</button>
+            </div>
+            <div style="display:flex;justify-content:flex-end;gap:8px;margin-bottom:8px;">
+              <label class="user-chip" style="height:34px;gap:8px;">
+                <input type="checkbox" bind:checked={keyInput.enabled} />
+                enabled
+              </label>
+              <label class="user-chip" style="height:34px;gap:8px;">
+                <input type="checkbox" bind:checked={keyInput.is_primary} />
+                set active
+              </label>
+            </div>
+
             {#if geminiMessage}
               <div class="admin-msg">{geminiMessage}</div>
             {/if}
@@ -471,7 +1028,7 @@
             {#if geminiError}
               <div class="auth-error" style="margin-bottom:8px;">{geminiError}</div>
             {/if}
-            {#if geminiCatalog.length > 0}
+            {#if keyInput.provider === 'gemini' && geminiCatalog.length > 0}
               <div class="gemini-model-table-wrap">
                 <table class="gemini-model-table">
                   <thead>
@@ -506,21 +1063,48 @@
                 </table>
               </div>
             {/if}
-            <div class="queue-list" style="max-height:110px;margin-bottom:12px;">
-              {#each providerKeys as k}
-                <div class="queue-item">
-                  {k.provider} / {k.key_alias} / {k.auth_mode} / {k.project_id || '-'}@{k.location || '-'} / {k.default_model_code || '-'} / {k.is_primary ? 'PRIMARY' : 'secondary'}
-                </div>
-              {/each}
+            <div class="gemini-model-table-wrap" style="max-height:160px;margin-bottom:12px;overflow-x:hidden;">
+              <table class="gemini-model-table admin-provider-table" style="table-layout:fixed;">
+                <thead>
+                  <tr>
+                    <th>Alias</th>
+                    <th>Provider</th>
+                    <th>Auth</th>
+                    <th>Account</th>
+                    <th>Status</th>
+                    <th>Updated</th>
+                    <th></th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {#each providerKeys as k}
+                    <tr>
+                      <td>{k.key_alias}</td>
+                      <td>{k.provider}</td>
+                      <td>{k.auth_mode}</td>
+                      <td>{k.account_email || '-'}</td>
+                      <td>{k.enabled ? (k.is_primary ? 'Active' : 'Saved') : 'Disabled'}</td>
+                      <td>{k.updated_at || '-'}</td>
+                      <td>
+                        <div style="display:flex;gap:6px;justify-content:flex-end;">
+                          <button class="icon-btn focusable" type="button" on:click={() => loadProviderKeyForEdit(k)} aria-label="edit key">✎</button>
+                          <button class="icon-btn focusable" type="button" on:click={() => testSavedProfile(k)} aria-label="test key">✓</button>
+                          <button class="icon-btn focusable" type="button" on:click={() => deleteProviderKey(k)} aria-label="delete key">×</button>
+                        </div>
+                      </td>
+                    </tr>
+                  {/each}
+                </tbody>
+              </table>
             </div>
 
             <div style="display:grid;grid-template-columns:0.8fr 1fr auto;gap:8px;margin-bottom:10px;">
-              <select class="field" bind:value={modelInput.provider}><option>gemini</option><option>gpt</option><option>claude</option><option>llama</option><option>lamma</option></select>
-              {#if geminiCatalog.length > 0}
+              <select class="field" bind:value={modelInput.provider}><option>gemini</option><option>openai-codex</option><option>gpt</option><option>claude</option><option>llama</option><option>lamma</option></select>
+              {#if modelCatalogCodes.length > 0}
                 <select class="field" bind:value={modelInput.model_code}>
                   <option value="" disabled>Select model from loaded catalog</option>
-                  {#each geminiCatalog as item}
-                    <option value={item.model_code}>{item.model_code}</option>
+                  {#each modelCatalogCodes as code}
+                    <option value={code}>{code}</option>
                   {/each}
                 </select>
               {:else}
@@ -541,7 +1125,7 @@
             <div style="display:grid;grid-template-columns:1fr 1fr 1fr auto;gap:8px;margin-bottom:8px;">
               <input class="field" placeholder="feature_code (e.g. note_summarize)" bind:value={featureInput.feature_code} />
               <input class="field" placeholder="display name" bind:value={featureInput.display_name} />
-              <select class="field" bind:value={featureInput.provider}><option>gemini</option><option>gpt</option><option>claude</option><option>llama</option><option>lamma</option></select>
+              <select class="field" bind:value={featureInput.provider}><option>gemini</option><option>openai-codex</option><option>gpt</option><option>claude</option><option>llama</option><option>lamma</option></select>
               <button class="btn-dark focusable" type="button" on:click={saveFeatureRoute}>Save Route</button>
             </div>
             <div style="display:grid;grid-template-columns:1.2fr 1fr 1fr 1fr;gap:8px;margin-bottom:8px;">

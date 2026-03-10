@@ -1,0 +1,9 @@
+{
+  "name": "potion-backend-bridge",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "dependencies": {
+    "@mariozechner/pi-ai": "^0.57.1"
+  }
+}

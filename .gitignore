@@ -17,3 +17,6 @@ android/**/build/
 .idea/
 .vscode/
 run_mvp.sh
+backend/node_modules/*
+frontend/public/fonts/*
+backend/pricing/*.csv

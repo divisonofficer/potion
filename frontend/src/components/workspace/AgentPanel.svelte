@@ -1,85 +1,128 @@
 <script>
   import Panel from '../ui/Panel.svelte'
   import QueueItem from './QueueItem.svelte'
-  import IconButton from '../ui/IconButton.svelte'
 
   export let active = null
   export let assets = []
   export let history = []
-  export let taskType = 'summarize'
-  export let taskInput = ''
-  export let onRunTask = () => {}
   export let onUploadAsset = () => {}
   export let lastTask = null
 
-  let tab = 'assets'
+  let section = 'queue'
 
   $: queueItems = [
-    { text: 'Handwriting to rendered output', status: 'ok' },
-    { text: 'Automate agent with template', status: 'warn' },
-    { text: 'Record task markdown', status: 'warn' },
-    { text: 'Create important matrix', status: 'ok' },
+    { text: 'Queued: convert audio segment to clean notes', status: 'warn' },
+    { text: 'Running: classify recent image attachment', status: 'ok' },
+    { text: 'Needs review: quiz patch for selected section', status: 'warn' },
+    { text: 'Done: key formula extraction', status: 'ok' },
   ]
 </script>
 
 <Panel className="agent-pane">
   <div class="agent-head">
-    <span style="display:flex;align-items:center;gap:6px;"><span style="color:#55b8af;">✧</span> AI Agent</span>
-    <IconButton label="Close panel" name="close" />
+    <div>
+      <div class="rail-kicker">Agent System</div>
+      <span>Background tools</span>
+    </div>
+    <div class="agent-head-status">Background</div>
   </div>
 
-  <div class="agent-activity">✧ AI Agent activity...</div>
+  <div class="agent-activity">The main prompt lives in the floating composer. This panel is for queue, patches, assets, and history.</div>
 
-  <div class="agent-title">Task Queue</div>
-  <div class="queue-list" style="max-height:220px;">
-    {#if lastTask}
-      <QueueItem text={`Task #${lastTask.id} ${lastTask.status}`} status={lastTask.status === 'done' ? 'ok' : 'warn'} />
+  <div class="agent-accordion">
+    <button
+      type="button"
+      class={`agent-section-toggle ${section === 'queue' ? 'active' : ''}`}
+      on:click={() => (section = section === 'queue' ? '' : 'queue')}
+    >
+      <span>Task queue</span>
+      <span>{section === 'queue' ? '−' : '+'}</span>
+    </button>
+    {#if section === 'queue'}
+      <div class="queue-list agent-section-body">
+        {#if lastTask}
+          <QueueItem text={`Task #${lastTask.id} ${lastTask.status}`} status={lastTask.status === 'done' ? 'ok' : 'warn'} />
+        {/if}
+        {#each queueItems as item}
+          <QueueItem text={item.text} status={item.status} />
+        {/each}
+      </div>
     {/if}
-    {#each queueItems as item}
-      <QueueItem text={item.text} status={item.status} />
-    {/each}
   </div>
 
-  <div style="display:grid;grid-template-columns:1fr auto;gap:6px;">
-    <select class="field" bind:value={taskType}>
-      <option value="summarize">summarize</option>
-      <option value="rewrite">rewrite</option>
-      <option value="action_items">action_items</option>
-    </select>
-    <button class="btn-dark focusable" type="button" on:click={onRunTask}>Run</button>
+  <div class="agent-accordion">
+    <button
+      type="button"
+      class={`agent-section-toggle ${section === 'patches' ? 'active' : ''}`}
+      on:click={() => (section = section === 'patches' ? '' : 'patches')}
+    >
+      <span>Suggested patches</span>
+      <span>{section === 'patches' ? '−' : '+'}</span>
+    </button>
+    {#if section === 'patches'}
+      <div class="queue-list agent-section-body">
+        <QueueItem text="Patch: convert selected bullets into exam checklist" status="warn" />
+        <QueueItem text="Patch: attach image explanation under theorem block" status="ok" />
+        <QueueItem text="Patch: generate short AI summary block" status="warn" />
+      </div>
+    {/if}
   </div>
-  <textarea class="field" style="min-height:74px" bind:value={taskInput} placeholder="Ask AI Agent..." />
 
-  <div style="display:flex;gap:8px;">
-    <button class={`icon-btn focusable ${tab === 'assets' ? 'active' : ''}`} type="button" on:click={() => (tab = 'assets')}>Assets</button>
-    <button class={`icon-btn focusable ${tab === 'history' ? 'active' : ''}`} type="button" on:click={() => (tab = 'history')}>History</button>
-  </div>
-
-  {#if !active}
-    <div style="color:var(--text-muted);font-size:13px;">Select a note to manage assets/history.</div>
-  {:else if tab === 'assets'}
-    <label class="field focusable" style="display:block;cursor:pointer;" for="asset-upload-file">
-      Drop or upload file
-    </label>
-    <input id="asset-upload-file" style="display:none;" type="file" on:change={onUploadAsset} />
-    <div class="queue-list" style="max-height:162px;">
-      {#if assets.length === 0}
-        <div style="color:var(--text-muted);font-size:13px;">No assets uploaded.</div>
+  <div class="agent-accordion">
+    <button
+      type="button"
+      class={`agent-section-toggle ${section === 'assets' ? 'active' : ''}`}
+      on:click={() => (section = section === 'assets' ? '' : 'assets')}
+    >
+      <span>Assets</span>
+      <span>{section === 'assets' ? '−' : '+'}</span>
+    </button>
+    {#if section === 'assets'}
+      {#if !active}
+        <div class="agent-section-empty">Select a note to manage assets.</div>
       {:else}
-        {#each assets as asset}
-          <QueueItem text={`${asset.original_name} (${asset.size_bytes} bytes)`} status="ok" />
-        {/each}
+        <div class="agent-section-body">
+          <label class="field focusable" style="display:block;cursor:pointer;" for="asset-upload-file">
+            Drop or upload file
+          </label>
+          <input id="asset-upload-file" style="display:none;" type="file" on:change={onUploadAsset} />
+          <div class="queue-list" style="max-height:162px;">
+            {#if assets.length === 0}
+              <div style="color:var(--text-muted);font-size:13px;">No assets uploaded.</div>
+            {:else}
+              {#each assets as asset}
+                <QueueItem text={`${asset.original_name} (${asset.size_bytes} bytes)`} status="ok" />
+              {/each}
+            {/if}
+          </div>
+        </div>
       {/if}
-    </div>
-  {:else}
-    <div class="queue-list" style="max-height:162px;">
-      {#if history.length === 0}
-        <div style="color:var(--text-muted);font-size:13px;">No revisions yet.</div>
+    {/if}
+  </div>
+
+  <div class="agent-accordion">
+    <button
+      type="button"
+      class={`agent-section-toggle ${section === 'history' ? 'active' : ''}`}
+      on:click={() => (section = section === 'history' ? '' : 'history')}
+    >
+      <span>History</span>
+      <span>{section === 'history' ? '−' : '+'}</span>
+    </button>
+    {#if section === 'history'}
+      {#if !active}
+        <div class="agent-section-empty">Select a note to inspect history.</div>
       {:else}
-        {#each history as rev}
-          <QueueItem text={`Revision ${rev.revision}`} status="ok" />
-        {/each}
+        <div class="queue-list agent-section-body" style="max-height:162px;">
+          {#if history.length === 0}
+            <div style="color:var(--text-muted);font-size:13px;">No revisions yet.</div>
+          {:else}
+            {#each history as rev}
+              <QueueItem text={`Revision ${rev.revision}`} status="ok" />
+            {/each}
+          {/if}
+        </div>
       {/if}
-    </div>
-  {/if}
+    {/if}
+  </div>
 </Panel>

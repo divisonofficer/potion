@@ -1,17 +1,26 @@
 <script>
   import Panel from '../ui/Panel.svelte'
+  import BlockNoteEditor from './BlockNoteEditor.svelte'
 
   export let notes = []
   export let active = null
   export let newTitle = ''
   export let titleDraft = ''
   export let markdownDraft = ''
+  export let blocks = []
+  export let noteMeta = { themeId: 'default-study' }
+  export let selectedBlockId = ''
+  export let showRawMarkdown = false
   export let onCreateNote = () => {}
   export let onSelectNote = () => {}
   export let onSave = () => {}
+  export let onUpdateBlock = () => {}
+  export let onAddBlock = () => {}
+  export let onApplyTheme = () => {}
+  export let onSelectBlock = () => {}
+  export let onToggleRawMarkdown = () => {}
 
-  $: lineCount = Math.max((markdownDraft || '').split('\n').length, 20)
-  $: lineNumbers = Array.from({ length: lineCount }, (_, i) => i + 1)
+  $: blockCount = blocks.length
 </script>
 
 <Panel className="editor-pane">
@@ -49,21 +58,22 @@
 
   <div style="padding:10px;border-bottom:1px solid #30343c;display:grid;grid-template-columns:1fr auto auto;gap:8px;">
     <input class="field" placeholder="Title" bind:value={titleDraft} />
-    <div style="display:flex;align-items:center;color:#8c94a7;font-size:13px;">rev {active?.revision ?? '-'}</div>
+    <div style="display:flex;align-items:center;color:#8c94a7;font-size:13px;">{blockCount} blocks</div>
     <button class="btn-dark focusable" type="button" on:click={onSave}>Save</button>
   </div>
 
-  <div class="editor-body">
-    <div class="line-numbers">
-      {#each lineNumbers as n}
-        <div>{n}</div>
-      {/each}
-    </div>
-    <textarea
-      class="editor-text"
-      bind:value={markdownDraft}
-      placeholder="Write markdown..."
-      aria-label="Markdown editor"
-    ></textarea>
+  <div class="block-editor-frame">
+    <BlockNoteEditor
+      {blocks}
+      {selectedBlockId}
+      {noteMeta}
+      rawMarkdown={markdownDraft}
+      {showRawMarkdown}
+      on:updateblock={(event) => onUpdateBlock(event.detail.blockId, event.detail.patch)}
+      on:addblock={(event) => onAddBlock(event.detail.type)}
+      on:applytheme={(event) => onApplyTheme(event.detail.themeId)}
+      on:selectblock={(event) => onSelectBlock(event.detail.blockId)}
+      on:togglerawmarkdown={onToggleRawMarkdown}
+    />
   </div>
 </Panel>

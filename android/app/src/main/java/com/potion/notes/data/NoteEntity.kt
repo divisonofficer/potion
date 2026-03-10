@@ -8,5 +8,6 @@ data class NoteEntity(
     @PrimaryKey(autoGenerate = true) val id: Long = 0,
     val title: String,
     val markdown: String,
+    val noteMeta: String = "{}",
     val updatedAt: Long = System.currentTimeMillis()
 )

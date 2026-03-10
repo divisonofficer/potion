@@ -6,7 +6,7 @@ class NoteRepository(private val dao: NoteDao) {
     fun observeNotes(): Flow<List<NoteEntity>> = dao.observeAll()
 
     suspend fun create(title: String): Long {
-        return dao.insert(NoteEntity(title = title, markdown = ""))
+        return dao.insert(NoteEntity(title = title, markdown = "## New note", noteMeta = """{"version":1,"editorMode":"block","themeId":"default-study"}"""))
     }
 
     suspend fun update(note: NoteEntity) {

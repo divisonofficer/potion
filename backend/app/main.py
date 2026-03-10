@@ -5,12 +5,15 @@ import csv
 import json
 import hashlib
 import os
+import subprocess
 import shutil
 import sqlite3
+import threading
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Generator, Literal
+from urllib.parse import urlencode, urlparse, parse_qs
 from uuid import uuid4
 from secrets import token_urlsafe
 
@@ -20,8 +23,9 @@ from argon2.exceptions import VerifyMismatchError
 from cryptography.fernet import Fernet
 from fastapi import FastAPI, File, Form, Header, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, HTMLResponse
 from pydantic import BaseModel, Field
+import httpx
 
 try:
     from google import genai
@@ -40,6 +44,11 @@ PRICING_DIR = BASE_DIR / "pricing"
 GEMINI_PRICING_CSV = PRICING_DIR / "gemini_vertex_pricing_2026_03.csv"
 SESSION_TTL_DAYS = 14
 PASSWORD_HASHER = PasswordHasher()
+OPENAI_CODEX_OAUTH_CLIENT_ID = "app_EMoamEEZ73f0CkXaXp7hrann"
+OPENAI_CODEX_OAUTH_AUTHORIZE_URL = "https://auth.openai.com/oauth/authorize"
+OPENAI_CODEX_OAUTH_TOKEN_URL = "https://auth.openai.com/oauth/token"
+OPENAI_CODEX_OAUTH_REDIRECT_URI = "http://localhost:1455/auth/callback"
+OPENAI_CODEX_OAUTH_SCOPE = "openid profile email offline_access"
 
 
 def _fernet() -> Fernet:
@@ -65,8 +74,23 @@ def utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def _log(msg: str) -> None:
+    print(f"[potion][{utc_now_iso()}] {msg}", flush=True)
+
+
 def token_hash(token: str) -> str:
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+def _b64url_no_pad(raw: bytes) -> str:
+    return base64.urlsafe_b64encode(raw).decode("utf-8").rstrip("=")
+
+
+def _generate_pkce_pair() -> tuple[str, str]:
+    verifier = _b64url_no_pad(os.urandom(32))
+    digest = hashlib.sha256(verifier.encode("utf-8")).digest()
+    challenge = _b64url_no_pad(digest)
+    return verifier, challenge
 
 
 @contextmanager
@@ -97,6 +121,7 @@ def init_db() -> None:
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 title TEXT NOT NULL,
                 current_markdown TEXT NOT NULL,
+                note_meta TEXT NOT NULL DEFAULT '{}',
                 revision INTEGER NOT NULL DEFAULT 1,
                 updated_at TEXT NOT NULL,
                 created_at TEXT NOT NULL
@@ -308,6 +333,28 @@ def init_db() -> None:
             )
             """
         )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS llm_oauth_flows (
+                id TEXT PRIMARY KEY,
+                provider TEXT NOT NULL,
+                key_alias TEXT NOT NULL,
+                state_token TEXT NOT NULL,
+                account_email TEXT,
+                scopes_csv TEXT,
+                transport TEXT,
+                base_url TEXT,
+                is_primary INTEGER NOT NULL DEFAULT 0,
+                status TEXT NOT NULL,
+                error_message TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                completed_at TEXT
+            )
+            """
+        )
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_llm_oauth_flows_provider ON llm_oauth_flows(provider)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_llm_oauth_flows_status ON llm_oauth_flows(status)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_users_role ON users(role)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_users_status ON users(status)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_users_whitelist ON users(is_email_whitelisted)")
@@ -317,6 +364,9 @@ def init_db() -> None:
         conn.execute("CREATE INDEX IF NOT EXISTS idx_sessions_expires_at ON login_sessions(expires_at)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_feature_routes_provider ON llm_feature_routes(provider)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_model_pricing_provider ON llm_model_pricing(provider)")
+        ensure_column("llm_oauth_flows", "code_verifier", "TEXT")
+        ensure_column("llm_oauth_flows", "authorize_url", "TEXT")
+        ensure_column("notes", "note_meta", "TEXT NOT NULL DEFAULT '{}'")
         # Cleanup invalid TOTP rows that were created with non-user ids by older logic.
         conn.execute(
             """
@@ -329,11 +379,13 @@ def init_db() -> None:
 class NoteCreate(BaseModel):
     title: str = Field(min_length=1, max_length=120)
     markdown: str = ""
+    note_meta: dict[str, Any] = Field(default_factory=dict)
 
 
 class NotePatch(BaseModel):
     title: str | None = Field(default=None, min_length=1, max_length=120)
     markdown: str | None = None
+    note_meta: dict[str, Any] | None = None
     base_revision: int = Field(ge=1)
 
 
@@ -341,6 +393,7 @@ class NoteOut(BaseModel):
     id: int
     title: str
     current_markdown: str
+    note_meta: dict[str, Any]
     revision: int
     updated_at: str
     created_at: str
@@ -349,6 +402,7 @@ class NoteOut(BaseModel):
 class NoteListItem(BaseModel):
     id: int
     title: str
+    note_meta: dict[str, Any]
     revision: int
     updated_at: str
 
@@ -479,10 +533,14 @@ class LlmProviderKeyUpsertRequest(BaseModel):
     provider: str = Field(min_length=2, max_length=40)
     key_alias: str = Field(min_length=1, max_length=120)
     api_key: str | None = None
-    auth_mode: Literal["api_key", "vertex_service_account"] = "api_key"
+    auth_mode: Literal["api_key", "vertex_service_account", "oauth_token"] = "api_key"
     project_id: str | None = None
     location: str | None = "us-central1"
     service_account_json: str | None = None
+    account_email: str | None = None
+    scopes_csv: str | None = None
+    transport: str | None = None
+    base_url: str | None = None
     enabled: bool = True
     is_primary: bool = False
     default_model_code: str | None = None
@@ -492,13 +550,28 @@ class LlmProviderKeyOut(BaseModel):
     id: str
     provider: str
     key_alias: str
-    auth_mode: Literal["api_key", "vertex_service_account"]
+    auth_mode: Literal["api_key", "vertex_service_account", "oauth_token"]
     project_id: str | None = None
     location: str | None = None
+    account_email: str | None = None
+    transport: str | None = None
     enabled: bool
     is_primary: bool
     default_model_code: str | None
     updated_at: str
+
+
+class LlmProviderKeyPatchRequest(BaseModel):
+    new_key_alias: str | None = Field(default=None, min_length=1, max_length=120)
+    enabled: bool | None = None
+    is_primary: bool | None = None
+    default_model_code: str | None = None
+    project_id: str | None = None
+    location: str | None = None
+    account_email: str | None = None
+    scopes_csv: str | None = None
+    transport: str | None = None
+    base_url: str | None = None
 
 
 class LlmModelUpsertRequest(BaseModel):
@@ -619,6 +692,45 @@ class GeminiSavedModelsRequest(BaseModel):
     key_alias: str = Field(min_length=1, max_length=120)
 
 
+class OpenAICodexSavedModelsRequest(BaseModel):
+    provider: str = "openai-codex"
+    key_alias: str = Field(min_length=1, max_length=120)
+
+
+class OpenAICodexTokenValidateResponse(BaseModel):
+    valid: bool
+    message: str
+    models: list[str]
+
+
+class OpenAICodexOAuthStartRequest(BaseModel):
+    key_alias: str = Field(min_length=1, max_length=120)
+    account_email: str | None = None
+    scopes_csv: str | None = None
+    transport: str | None = "chatgpt_codex"
+    base_url: str | None = "https://api.openai.com/v1"
+    is_primary: bool = False
+
+
+class OpenAICodexOAuthStartResponse(BaseModel):
+    flow_id: str
+    authorize_url: str
+    status: str
+
+
+class OpenAICodexOAuthFlowStatusOut(BaseModel):
+    flow_id: str
+    status: Literal["pending", "completed", "failed"]
+    key_alias: str
+    provider: str = "openai-codex"
+    error_message: str | None = None
+    completed_at: str | None = None
+
+
+class OpenAICodexOAuthSubmitRequest(BaseModel):
+    manual_code_or_redirect_url: str = Field(min_length=2, max_length=8000)
+
+
 DEFAULT_FEATURE_ROUTES: list[dict[str, Any]] = [
     {
         "feature_code": "note_summarize",
@@ -660,6 +772,10 @@ DEFAULT_FEATURE_ROUTES: list[dict[str, Any]] = [
 
 
 app = FastAPI(title="Potion Notes API", version="0.2.0")
+
+CODEX_BRIDGE_SCRIPT = BASE_DIR / "scripts" / "codex_oauth_bridge.mjs"
+_CODEX_FLOW_LOCK = threading.Lock()
+_CODEX_FLOW_RUNTIME: dict[str, dict[str, Any]] = {}
 
 app.add_middleware(
     CORSMiddleware,
@@ -1057,18 +1173,431 @@ def _to_feature_route_out(row: sqlite3.Row) -> LlmFeatureRouteOut:
     )
 
 
+def _normalize_provider_name(provider: str) -> str:
+    p = provider.strip().lower()
+    if p in {"openai_codex_oauth", "openai-codex-oauth"}:
+        return "openai-codex"
+    return p
+
+
+def _openai_codex_list_models(access_token: str, base_url: str | None = None) -> list[str]:
+    token = access_token.strip()
+    if not token:
+        raise HTTPException(status_code=400, detail="Access token is required")
+    url_base = (base_url or "https://api.openai.com/v1").rstrip("/")
+    endpoint = f"{url_base}/models"
+    try:
+        with httpx.Client(timeout=15.0) as client:
+            res = client.get(endpoint, headers={"Authorization": f"Bearer {token}"})
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Token validation request failed: {exc}") from exc
+    if res.status_code in {401, 403}:
+        raise HTTPException(status_code=401, detail="Token unauthorized for configured endpoint")
+    if res.status_code >= 400:
+        raise HTTPException(status_code=400, detail=f"Model list request failed: {res.status_code} {res.text[:200]}")
+    payload = res.json()
+    items = payload.get("data") if isinstance(payload, dict) else None
+    if not isinstance(items, list):
+        return []
+    names = [str(it.get("id", "")).strip() for it in items if isinstance(it, dict) and it.get("id")]
+    names = [n for n in names if n]
+    codex_first = sorted([n for n in names if "codex" in n.lower()])
+    others = sorted([n for n in names if "codex" not in n.lower()])
+    return codex_first + others
+
+
+def _decode_jwt_payload_unverified(token: str) -> dict[str, Any]:
+    parts = token.split(".")
+    if len(parts) < 2:
+        return {}
+    payload = parts[1]
+    padding = "=" * (-len(payload) % 4)
+    try:
+        raw = base64.urlsafe_b64decode(payload + padding)
+        parsed = json.loads(raw.decode("utf-8"))
+        return parsed if isinstance(parsed, dict) else {}
+    except Exception:
+        return {}
+
+
+def _extract_codex_account_id(token: str) -> str | None:
+    payload = _decode_jwt_payload_unverified(token)
+    auth = payload.get("https://api.openai.com/auth")
+    if isinstance(auth, dict):
+        aid = auth.get("chatgpt_account_id")
+        if isinstance(aid, str) and aid.strip():
+            return aid.strip()
+    return None
+
+
+def _is_token_expired(token: str) -> bool:
+    payload = _decode_jwt_payload_unverified(token)
+    exp = payload.get("exp")
+    if not isinstance(exp, (int, float)):
+        return False
+    now_epoch = datetime.now(timezone.utc).timestamp()
+    return float(exp) <= now_epoch
+
+
+def _openai_codex_default_models() -> list[str]:
+    return [
+        "gpt-5.4-codex",
+        "gpt-5.3-codex",
+        "gpt-5.1-codex-mini",
+        "gpt-5.1",
+    ]
+
+
+def _validate_openai_codex_saved_credential(
+    token: str,
+    config_json: str | None,
+) -> tuple[list[str], str]:
+    cfg = json.loads(config_json) if config_json else {}
+    transport = str(cfg.get("transport") or "chatgpt_codex").strip().lower()
+    base_url = str(cfg.get("base_url") or "").strip()
+    if _is_token_expired(token):
+        raise HTTPException(status_code=401, detail="OAuth token is expired")
+    account_id = _extract_codex_account_id(token)
+    if transport == "chatgpt_codex":
+        if not account_id:
+            raise HTTPException(status_code=401, detail="OAuth token missing ChatGPT account claim")
+        models = _openai_codex_default_models()
+        msg = f"Codex OAuth token validated (chatgpt_codex, account={account_id[:10]}...)."
+        return models, msg
+    models = _openai_codex_list_models(token, base_url=base_url or None)
+    return models, f"Token validated against OpenAI endpoint ({base_url or 'https://api.openai.com/v1'})."
+
+
+def _parse_oauth_manual_input(value: str) -> tuple[str | None, str | None]:
+    text = value.strip()
+    if not text:
+        return None, None
+    try:
+        parsed = urlparse(text)
+        qs = parse_qs(parsed.query)
+        code = (qs.get("code") or [None])[0]
+        state = (qs.get("state") or [None])[0]
+        if code:
+            return str(code), str(state) if state else None
+    except Exception:
+        pass
+    if "code=" in text:
+        qs = parse_qs(text)
+        code = (qs.get("code") or [None])[0]
+        state = (qs.get("state") or [None])[0]
+        if code:
+            return str(code), str(state) if state else None
+    if "#" in text:
+        parts = text.split("#", 1)
+        if parts and parts[0]:
+            return parts[0].strip(), parts[1].strip() if len(parts) > 1 else None
+    return text, None
+
+
+def _codex_oauth_env() -> dict[str, str]:
+    client_id = (os.getenv("CODEX_OAUTH_CLIENT_ID") or "").strip()
+    client_secret = (os.getenv("CODEX_OAUTH_CLIENT_SECRET") or "").strip()
+    authorize_url = (os.getenv("CODEX_OAUTH_AUTHORIZE_URL") or "").strip()
+    token_url = (os.getenv("CODEX_OAUTH_TOKEN_URL") or "").strip()
+    redirect_uri = (os.getenv("CODEX_OAUTH_REDIRECT_URI") or "").strip()
+    if not all([client_id, client_secret, authorize_url, token_url, redirect_uri]):
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "Codex OAuth backend is not configured. "
+                "Set CODEX_OAUTH_CLIENT_ID, CODEX_OAUTH_CLIENT_SECRET, CODEX_OAUTH_AUTHORIZE_URL, "
+                "CODEX_OAUTH_TOKEN_URL, CODEX_OAUTH_REDIRECT_URI."
+            ),
+        )
+    return {
+        "client_id": client_id,
+        "client_secret": client_secret,
+        "authorize_url": authorize_url,
+        "token_url": token_url,
+        "redirect_uri": redirect_uri,
+    }
+
+
+def _upsert_openai_codex_provider_key(
+    *,
+    key_alias: str,
+    access_token: str,
+    account_email: str | None,
+    scopes_csv: str | None,
+    transport: str | None,
+    base_url: str | None,
+    is_primary: bool,
+) -> None:
+    now = utc_now_iso()
+    provider = "openai-codex"
+    auth_mode = "oauth_token"
+    token = access_token.strip()
+    if not token:
+        raise HTTPException(status_code=400, detail="OAuth access token is empty")
+    encrypted = encrypt_value(token)
+    cfg = {
+        "account_email": account_email,
+        "scopes_csv": scopes_csv,
+        "transport": (transport or "chatgpt_codex").strip(),
+        "base_url": (base_url or "https://api.openai.com/v1").strip(),
+    }
+    with get_conn() as conn:
+        if is_primary:
+            conn.execute("UPDATE llm_provider_keys SET is_primary = 0 WHERE provider = ?", (provider,))
+        existing = conn.execute(
+            "SELECT id FROM llm_provider_keys WHERE provider = ? AND key_alias = ?",
+            (provider, key_alias),
+        ).fetchone()
+        if existing is None:
+            conn.execute(
+                """
+                INSERT INTO llm_provider_keys (
+                    id, provider, key_alias, api_key_encrypted, credential_encrypted, auth_mode, config_json,
+                    enabled, is_primary, default_model_code, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    str(uuid4()),
+                    provider,
+                    key_alias,
+                    encrypted,
+                    encrypted,
+                    auth_mode,
+                    json.dumps(cfg),
+                    1,
+                    1 if is_primary else 0,
+                    None,
+                    now,
+                    now,
+                ),
+            )
+        else:
+            conn.execute(
+                """
+                UPDATE llm_provider_keys
+                SET api_key_encrypted = ?, credential_encrypted = ?, auth_mode = ?, config_json = ?, enabled = 1, is_primary = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (
+                    encrypted,
+                    encrypted,
+                    auth_mode,
+                    json.dumps(cfg),
+                    1 if is_primary else 0,
+                    now,
+                    existing["id"],
+                ),
+            )
+
+
+def _set_oauth_flow_status(flow_id: str, status: str, error_message: str | None = None) -> None:
+    now = utc_now_iso()
+    with get_conn() as conn:
+        conn.execute(
+            """
+            UPDATE llm_oauth_flows
+            SET status = ?, error_message = ?, updated_at = ?, completed_at = ?
+            WHERE id = ?
+            """,
+            (status, error_message, now, now if status in {"completed", "failed"} else None, flow_id),
+        )
+
+
+def _load_oauth_flow_for_bridge(flow_id: str) -> sqlite3.Row:
+    with get_conn() as conn:
+        row = conn.execute(
+            """
+            SELECT id, key_alias, account_email, scopes_csv, transport, base_url, is_primary
+            FROM llm_oauth_flows
+            WHERE id = ?
+            """,
+            (flow_id,),
+        ).fetchone()
+    if row is None:
+        raise HTTPException(status_code=404, detail="OAuth flow not found")
+    return row
+
+
+def _start_codex_bridge_process(flow_id: str) -> str:
+    if not CODEX_BRIDGE_SCRIPT.exists():
+        raise HTTPException(status_code=500, detail=f"Bridge script missing: {CODEX_BRIDGE_SCRIPT}")
+    _log(f"codex_oauth bridge_start flow_id={flow_id}")
+    try:
+        proc = subprocess.Popen(
+            ["node", str(CODEX_BRIDGE_SCRIPT)],
+            cwd=str(BASE_DIR),
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            bufsize=1,
+        )
+    except Exception as exc:
+        _log(f"codex_oauth bridge_start_failed flow_id={flow_id} error={exc}")
+        raise HTTPException(status_code=500, detail=f"Failed to start codex oauth bridge: {exc}") from exc
+    event = threading.Event()
+    with _CODEX_FLOW_LOCK:
+        _CODEX_FLOW_RUNTIME[flow_id] = {
+            "process": proc,
+            "event": event,
+            "auth_url": "",
+            "status": "pending",
+            "error": None,
+            "last_prompt": "",
+        }
+
+    def _stdout_reader() -> None:
+        try:
+            assert proc.stdout is not None
+            for line in proc.stdout:
+                raw = line.strip()
+                if not raw:
+                    continue
+                try:
+                    msg = json.loads(raw)
+                except Exception:
+                    continue
+                mtype = str(msg.get("type") or "")
+                with _CODEX_FLOW_LOCK:
+                    runtime = _CODEX_FLOW_RUNTIME.get(flow_id)
+                if runtime is None:
+                    continue
+                if mtype == "auth_url":
+                    runtime["auth_url"] = str(msg.get("url") or "")
+                    runtime["status"] = "pending"
+                    _log(f"codex_oauth auth_url_ready flow_id={flow_id}")
+                    event.set()
+                elif mtype == "prompt":
+                    runtime["last_prompt"] = str(msg.get("message") or "")
+                    _log(f"codex_oauth prompt flow_id={flow_id} message={runtime['last_prompt']}")
+                elif mtype == "success":
+                    creds = msg.get("credentials") if isinstance(msg.get("credentials"), dict) else {}
+                    access_token = str(creds.get("access") or "").strip()
+                    try:
+                        flow = _load_oauth_flow_for_bridge(flow_id)
+                        _upsert_openai_codex_provider_key(
+                            key_alias=flow["key_alias"],
+                            access_token=access_token,
+                            account_email=flow["account_email"],
+                            scopes_csv=flow["scopes_csv"],
+                            transport=flow["transport"],
+                            base_url=flow["base_url"],
+                            is_primary=bool(flow["is_primary"]),
+                        )
+                        _set_oauth_flow_status(flow_id, "completed", None)
+                        runtime["status"] = "completed"
+                        _log(f"codex_oauth completed flow_id={flow_id}")
+                    except Exception as exc:
+                        err = str(exc)
+                        _set_oauth_flow_status(flow_id, "failed", err[:500])
+                        runtime["status"] = "failed"
+                        runtime["error"] = err
+                        _log(f"codex_oauth complete_failed flow_id={flow_id} error={err}")
+                    finally:
+                        event.set()
+                elif mtype == "error":
+                    err = str(msg.get("message") or "bridge_error")
+                    _set_oauth_flow_status(flow_id, "failed", err[:500])
+                    runtime["status"] = "failed"
+                    runtime["error"] = err
+                    _log(f"codex_oauth bridge_error flow_id={flow_id} error={err}")
+                    event.set()
+        finally:
+            _log(f"codex_oauth bridge_exit flow_id={flow_id}")
+            with _CODEX_FLOW_LOCK:
+                _CODEX_FLOW_RUNTIME.pop(flow_id, None)
+
+    def _stderr_reader() -> None:
+        try:
+            assert proc.stderr is not None
+            for line in proc.stderr:
+                msg = line.strip()
+                if not msg:
+                    continue
+                with _CODEX_FLOW_LOCK:
+                    runtime = _CODEX_FLOW_RUNTIME.get(flow_id)
+                if runtime is not None:
+                    runtime["error"] = msg[:500]
+                    _log(f"codex_oauth bridge_stderr flow_id={flow_id} msg={msg[:240]}")
+        except Exception:
+            pass
+
+    threading.Thread(target=_stdout_reader, daemon=True).start()
+    threading.Thread(target=_stderr_reader, daemon=True).start()
+
+    if not event.wait(timeout=20.0):
+        try:
+            proc.kill()
+        except Exception:
+            pass
+        _set_oauth_flow_status(flow_id, "failed", "bridge_timeout_waiting_auth_url")
+        _log(f"codex_oauth auth_url_timeout flow_id={flow_id}")
+        raise HTTPException(status_code=500, detail="Codex OAuth bridge timeout while waiting auth URL")
+    with _CODEX_FLOW_LOCK:
+        runtime = _CODEX_FLOW_RUNTIME.get(flow_id, {})
+        auth_url = str(runtime.get("auth_url") or "")
+        status = str(runtime.get("status") or "")
+        err = runtime.get("error")
+    if status == "failed":
+        _log(f"codex_oauth start_failed flow_id={flow_id} error={err}")
+        raise HTTPException(status_code=400, detail=f"Codex OAuth bridge failed: {err or 'unknown error'}")
+    if not auth_url:
+        _log(f"codex_oauth start_failed flow_id={flow_id} error=missing_auth_url")
+        raise HTTPException(status_code=500, detail="Codex OAuth bridge did not provide auth URL")
+    _log(f"codex_oauth start_ok flow_id={flow_id}")
+    return auth_url
+
+
+def _submit_codex_bridge_manual_input(flow_id: str, manual_value: str) -> None:
+    with _CODEX_FLOW_LOCK:
+        runtime = _CODEX_FLOW_RUNTIME.get(flow_id)
+    if runtime is None:
+        raise HTTPException(status_code=404, detail="OAuth bridge flow runtime not found")
+    proc = runtime.get("process")
+    if not isinstance(proc, subprocess.Popen):
+        raise HTTPException(status_code=500, detail="OAuth bridge process missing")
+    if proc.poll() is not None:
+        raise HTTPException(status_code=400, detail="OAuth bridge process is not running")
+    stdin = proc.stdin
+    if stdin is None:
+        raise HTTPException(status_code=500, detail="OAuth bridge stdin unavailable")
+    stdin.write(json.dumps({"type": "manual_code", "value": manual_value}) + "\n")
+    stdin.flush()
+    _log(f"codex_oauth manual_input_submitted flow_id={flow_id}")
+
+
 @app.get("/health")
 def health() -> dict[str, str]:
     return {"status": "ok"}
+
+
+def _decode_note_row(row: sqlite3.Row | None) -> dict[str, Any] | None:
+    if row is None:
+        return None
+    payload = dict(row)
+    payload["note_meta"] = _parse_note_meta_value(payload.get("note_meta"))
+    return payload
+
+
+def _parse_note_meta_value(raw_meta: Any) -> dict[str, Any]:
+    if isinstance(raw_meta, dict):
+        return raw_meta
+    if not raw_meta:
+        return {}
+    try:
+        parsed = json.loads(raw_meta)
+    except (TypeError, json.JSONDecodeError):
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
 
 
 @app.get("/notes", response_model=list[NoteListItem])
 def list_notes() -> list[NoteListItem]:
     with get_conn() as conn:
         rows = conn.execute(
-            "SELECT id, title, revision, updated_at FROM notes ORDER BY updated_at DESC"
+            "SELECT id, title, note_meta, revision, updated_at FROM notes ORDER BY updated_at DESC"
         ).fetchall()
-    return [NoteListItem(**dict(r)) for r in rows]
+    return [NoteListItem(**_decode_note_row(r)) for r in rows]
 
 
 @app.post("/notes", response_model=NoteOut, status_code=201)
@@ -1077,10 +1606,10 @@ def create_note(payload: NoteCreate) -> NoteOut:
     with get_conn() as conn:
         cur = conn.execute(
             """
-            INSERT INTO notes (title, current_markdown, revision, updated_at, created_at)
-            VALUES (?, ?, 1, ?, ?)
+            INSERT INTO notes (title, current_markdown, note_meta, revision, updated_at, created_at)
+            VALUES (?, ?, ?, 1, ?, ?)
             """,
-            (payload.title, payload.markdown, now, now),
+            (payload.title, payload.markdown, json.dumps(payload.note_meta), now, now),
         )
         note_id = cur.lastrowid
         conn.execute(
@@ -1094,7 +1623,7 @@ def create_note(payload: NoteCreate) -> NoteOut:
 
     if row is None:
         raise HTTPException(status_code=500, detail="Failed to load created note")
-    return NoteOut(**dict(row))
+    return NoteOut(**_decode_note_row(row))
 
 
 @app.get("/notes/{note_id}", response_model=NoteOut)
@@ -1104,7 +1633,7 @@ def get_note(note_id: int) -> NoteOut:
 
     if row is None:
         raise HTTPException(status_code=404, detail="Note not found")
-    return NoteOut(**dict(row))
+    return NoteOut(**_decode_note_row(row))
 
 
 @app.patch("/notes/{note_id}", response_model=NoteOut)
@@ -1130,16 +1659,17 @@ def patch_note(note_id: int, payload: NotePatch) -> NoteOut:
             if payload.markdown is not None
             else current["current_markdown"]
         )
+        next_note_meta = payload.note_meta if payload.note_meta is not None else _parse_note_meta_value(current.get("note_meta"))
         next_revision = current["revision"] + 1
         now = utc_now_iso()
 
         conn.execute(
             """
             UPDATE notes
-            SET title = ?, current_markdown = ?, revision = ?, updated_at = ?
+            SET title = ?, current_markdown = ?, note_meta = ?, revision = ?, updated_at = ?
             WHERE id = ?
             """,
-            (next_title, next_markdown, next_revision, now, note_id),
+            (next_title, next_markdown, json.dumps(next_note_meta), next_revision, now, note_id),
         )
         conn.execute(
             """
@@ -1153,7 +1683,7 @@ def patch_note(note_id: int, payload: NotePatch) -> NoteOut:
 
     if updated is None:
         raise HTTPException(status_code=500, detail="Failed to load updated note")
-    return NoteOut(**dict(updated))
+    return NoteOut(**_decode_note_row(updated))
 
 
 @app.get("/notes/{note_id}/history", response_model=list[NoteRevisionOut])
@@ -2037,6 +2567,297 @@ def admin_list_gemini_models_from_saved_key(
     )
 
 
+@app.post("/admin/llm/openai-codex/validate-token", response_model=OpenAICodexTokenValidateResponse)
+def admin_validate_openai_codex_token(
+    payload: OpenAICodexSavedModelsRequest,
+    authorization: str | None = Header(default=None),
+) -> OpenAICodexTokenValidateResponse:
+    _token, _admin = get_admin_auth(authorization)
+    alias = payload.key_alias.strip()
+    with get_conn() as conn:
+        row = conn.execute(
+            """
+            SELECT credential_encrypted, api_key_encrypted, config_json, enabled
+            FROM llm_provider_keys
+            WHERE provider = 'openai-codex' AND key_alias = ?
+            ORDER BY updated_at DESC
+            LIMIT 1
+            """,
+            (alias,),
+        ).fetchone()
+    if row is None:
+        raise HTTPException(status_code=404, detail="Saved openai-codex key alias not found")
+    if int(row["enabled"] or 0) == 0:
+        raise HTTPException(status_code=400, detail="Saved key alias is disabled")
+    encrypted = row["credential_encrypted"] or row["api_key_encrypted"]
+    if not encrypted:
+        raise HTTPException(status_code=400, detail="Saved key has no credential")
+    token = decrypt_value(encrypted)
+    models, validate_msg = _validate_openai_codex_saved_credential(token, row["config_json"])
+    return OpenAICodexTokenValidateResponse(
+        valid=True,
+        message=f"{validate_msg} Loaded {len(models)} models from openai-codex alias `{alias}`.",
+        models=models,
+    )
+
+
+@app.post("/admin/llm/openai-codex/models-from-saved-key", response_model=OpenAICodexTokenValidateResponse)
+def admin_list_openai_codex_models_from_saved_key(
+    payload: OpenAICodexSavedModelsRequest,
+    authorization: str | None = Header(default=None),
+) -> OpenAICodexTokenValidateResponse:
+    return admin_validate_openai_codex_token(payload, authorization)
+
+
+@app.post("/admin/llm/openai-codex/oauth/start", response_model=OpenAICodexOAuthStartResponse)
+def admin_openai_codex_oauth_start(
+    payload: OpenAICodexOAuthStartRequest,
+    authorization: str | None = Header(default=None),
+) -> OpenAICodexOAuthStartResponse:
+    _token, _admin = get_admin_auth(authorization)
+    flow_id = str(uuid4())
+    state_token = token_urlsafe(16)
+    verifier, challenge = _generate_pkce_pair()
+    now = utc_now_iso()
+    transport = payload.transport or "chatgpt_codex"
+    default_base = "https://chatgpt.com/backend-api" if transport == "chatgpt_codex" else "https://api.openai.com/v1"
+    base_url = payload.base_url or default_base
+    query = {
+        "response_type": "code",
+        "client_id": OPENAI_CODEX_OAUTH_CLIENT_ID,
+        "redirect_uri": OPENAI_CODEX_OAUTH_REDIRECT_URI,
+        "scope": OPENAI_CODEX_OAUTH_SCOPE,
+        "code_challenge": challenge,
+        "code_challenge_method": "S256",
+        "state": state_token,
+        "id_token_add_organizations": "true",
+        "codex_cli_simplified_flow": "true",
+        "originator": "pi",
+    }
+    authorize_url = f"{OPENAI_CODEX_OAUTH_AUTHORIZE_URL}?{urlencode(query)}"
+    with get_conn() as conn:
+        conn.execute(
+            """
+            INSERT INTO llm_oauth_flows (
+                id, provider, key_alias, state_token, account_email, scopes_csv, transport, base_url,
+                code_verifier, authorize_url, is_primary, status, error_message, created_at, updated_at, completed_at
+            ) VALUES (?, 'openai-codex', ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', NULL, ?, ?, NULL)
+            """,
+            (
+                flow_id,
+                payload.key_alias,
+                state_token,
+                payload.account_email,
+                payload.scopes_csv,
+                transport,
+                base_url,
+                verifier,
+                authorize_url,
+                1 if payload.is_primary else 0,
+                now,
+                now,
+            ),
+        )
+    _log(f"codex_oauth start flow_id={flow_id} alias={payload.key_alias} transport={transport}")
+    return OpenAICodexOAuthStartResponse(flow_id=flow_id, authorize_url=authorize_url, status="pending")
+
+
+@app.get("/auth/openai-codex/callback", response_class=HTMLResponse)
+def openai_codex_oauth_callback(
+    code: str | None = None,
+    state: str | None = None,
+    error: str | None = None,
+) -> HTMLResponse:
+    now = utc_now_iso()
+    if not state or ":" not in state:
+        return HTMLResponse("<h3>Codex OAuth callback failed: invalid state.</h3>", status_code=400)
+    flow_id, state_token = state.split(":", 1)
+    with get_conn() as conn:
+        flow = conn.execute(
+            """
+            SELECT id, key_alias, state_token, account_email, scopes_csv, transport, base_url, is_primary
+            FROM llm_oauth_flows
+            WHERE id = ?
+            """,
+            (flow_id,),
+        ).fetchone()
+        if flow is None:
+            return HTMLResponse("<h3>Codex OAuth callback failed: unknown flow.</h3>", status_code=404)
+        if flow["state_token"] != state_token:
+            conn.execute(
+                "UPDATE llm_oauth_flows SET status = 'failed', error_message = ?, updated_at = ?, completed_at = ? WHERE id = ?",
+                ("state_mismatch", now, now, flow_id),
+            )
+            return HTMLResponse("<h3>Codex OAuth callback failed: state mismatch.</h3>", status_code=400)
+        if error:
+            conn.execute(
+                "UPDATE llm_oauth_flows SET status = 'failed', error_message = ?, updated_at = ?, completed_at = ? WHERE id = ?",
+                (f"oauth_error:{error}", now, now, flow_id),
+            )
+            return HTMLResponse("<h3>Codex OAuth canceled or failed.</h3>", status_code=400)
+    if not code:
+        with get_conn() as conn:
+            conn.execute(
+                "UPDATE llm_oauth_flows SET status = 'failed', error_message = ?, updated_at = ?, completed_at = ? WHERE id = ?",
+                ("missing_code", now, now, flow_id),
+            )
+        return HTMLResponse("<h3>Codex OAuth callback failed: missing code.</h3>", status_code=400)
+    try:
+        oauth_cfg = _codex_oauth_env()
+        with httpx.Client(timeout=20.0) as client:
+            token_res = client.post(
+                oauth_cfg["token_url"],
+                data={
+                    "grant_type": "authorization_code",
+                    "code": code,
+                    "client_id": oauth_cfg["client_id"],
+                    "client_secret": oauth_cfg["client_secret"],
+                    "redirect_uri": oauth_cfg["redirect_uri"],
+                },
+                headers={"Content-Type": "application/x-www-form-urlencoded"},
+            )
+        if token_res.status_code >= 400:
+            with get_conn() as conn:
+                conn.execute(
+                    "UPDATE llm_oauth_flows SET status = 'failed', error_message = ?, updated_at = ?, completed_at = ? WHERE id = ?",
+                    (f"token_exchange_failed:{token_res.status_code}", now, now, flow_id),
+                )
+            return HTMLResponse("<h3>Codex OAuth token exchange failed.</h3>", status_code=400)
+        token_payload = token_res.json()
+        access_token = str(token_payload.get("access_token") or "").strip()
+        if not access_token:
+            with get_conn() as conn:
+                conn.execute(
+                    "UPDATE llm_oauth_flows SET status = 'failed', error_message = ?, updated_at = ?, completed_at = ? WHERE id = ?",
+                    ("missing_access_token", now, now, flow_id),
+                )
+            return HTMLResponse("<h3>Codex OAuth did not return access token.</h3>", status_code=400)
+        _upsert_openai_codex_provider_key(
+            key_alias=flow["key_alias"],
+            access_token=access_token,
+            account_email=flow["account_email"],
+            scopes_csv=flow["scopes_csv"],
+            transport=flow["transport"],
+            base_url=flow["base_url"],
+            is_primary=bool(flow["is_primary"]),
+        )
+        with get_conn() as conn:
+            conn.execute(
+                "UPDATE llm_oauth_flows SET status = 'completed', error_message = NULL, updated_at = ?, completed_at = ? WHERE id = ?",
+                (now, now, flow_id),
+            )
+        return HTMLResponse(
+            "<html><body style='font-family:sans-serif;padding:24px;'><h3>Codex OAuth connected.</h3><p>You can close this window and return to Admin Console.</p><script>window.close();</script></body></html>"
+        )
+    except Exception as exc:
+        with get_conn() as conn:
+            conn.execute(
+                "UPDATE llm_oauth_flows SET status = 'failed', error_message = ?, updated_at = ?, completed_at = ? WHERE id = ?",
+                (str(exc)[:500], now, now, flow_id),
+            )
+        return HTMLResponse("<h3>Codex OAuth callback failed during processing.</h3>", status_code=500)
+
+
+@app.get("/admin/llm/openai-codex/oauth/flows/{flow_id}", response_model=OpenAICodexOAuthFlowStatusOut)
+def admin_openai_codex_oauth_flow_status(
+    flow_id: str,
+    authorization: str | None = Header(default=None),
+) -> OpenAICodexOAuthFlowStatusOut:
+    _token, _admin = get_admin_auth(authorization)
+    with get_conn() as conn:
+        row = conn.execute(
+            """
+            SELECT id, provider, key_alias, status, error_message, completed_at
+            FROM llm_oauth_flows
+            WHERE id = ?
+            """,
+            (flow_id,),
+        ).fetchone()
+    if row is None:
+        raise HTTPException(status_code=404, detail="OAuth flow not found")
+    raw_status = str(row["status"] or "failed").lower()
+    status: Literal["pending", "completed", "failed"] = "failed"
+    if raw_status in {"pending", "completed", "failed"}:
+        status = raw_status  # type: ignore[assignment]
+    return OpenAICodexOAuthFlowStatusOut(
+        flow_id=row["id"],
+        status=status,
+        key_alias=row["key_alias"],
+        provider=row["provider"] or "openai-codex",
+        error_message=row["error_message"],
+        completed_at=row["completed_at"],
+    )
+
+
+@app.post("/admin/llm/openai-codex/oauth/flows/{flow_id}/submit", response_model=OpenAICodexOAuthFlowStatusOut)
+def admin_openai_codex_oauth_submit_manual_code(
+    flow_id: str,
+    payload: OpenAICodexOAuthSubmitRequest,
+    authorization: str | None = Header(default=None),
+) -> OpenAICodexOAuthFlowStatusOut:
+    _token, _admin = get_admin_auth(authorization)
+    raw = payload.manual_code_or_redirect_url.strip()
+    code, state = _parse_oauth_manual_input(raw)
+    if not code:
+        raise HTTPException(status_code=400, detail="Could not parse authorization code from input")
+    with get_conn() as conn:
+        row = conn.execute(
+            """
+            SELECT id, key_alias, state_token, code_verifier, account_email, scopes_csv, transport, base_url, is_primary, status
+            FROM llm_oauth_flows
+            WHERE id = ?
+            """,
+            (flow_id,),
+        ).fetchone()
+    if row is None:
+        raise HTTPException(status_code=404, detail="OAuth flow not found")
+    if state and row["state_token"] and state != row["state_token"]:
+        _set_oauth_flow_status(flow_id, "failed", "state_mismatch")
+        raise HTTPException(status_code=400, detail="State mismatch")
+    verifier = str(row["code_verifier"] or "").strip()
+    if not verifier:
+        _set_oauth_flow_status(flow_id, "failed", "missing_code_verifier")
+        raise HTTPException(status_code=400, detail="OAuth flow is missing code verifier. Start OAuth again.")
+    try:
+        with httpx.Client(timeout=20.0) as client:
+            token_res = client.post(
+                OPENAI_CODEX_OAUTH_TOKEN_URL,
+                data={
+                    "grant_type": "authorization_code",
+                    "code": code,
+                    "client_id": OPENAI_CODEX_OAUTH_CLIENT_ID,
+                    "code_verifier": verifier,
+                    "redirect_uri": OPENAI_CODEX_OAUTH_REDIRECT_URI,
+                },
+                headers={"Content-Type": "application/x-www-form-urlencoded"},
+            )
+        if token_res.status_code >= 400:
+            _set_oauth_flow_status(flow_id, "failed", f"token_exchange_failed:{token_res.status_code}")
+            raise HTTPException(status_code=400, detail=f"Token exchange failed: {token_res.status_code}")
+        token_payload = token_res.json()
+        access_token = str(token_payload.get("access_token") or "").strip()
+        if not access_token:
+            _set_oauth_flow_status(flow_id, "failed", "missing_access_token")
+            raise HTTPException(status_code=400, detail="OAuth response missing access_token")
+        _upsert_openai_codex_provider_key(
+            key_alias=row["key_alias"],
+            access_token=access_token,
+            account_email=row["account_email"],
+            scopes_csv=row["scopes_csv"],
+            transport=row["transport"],
+            base_url=row["base_url"],
+            is_primary=bool(row["is_primary"]),
+        )
+        _set_oauth_flow_status(flow_id, "completed", None)
+        _log(f"codex_oauth submit_completed flow_id={flow_id} alias={row['key_alias']}")
+    except HTTPException:
+        raise
+    except Exception as exc:
+        _set_oauth_flow_status(flow_id, "failed", str(exc)[:500])
+        raise HTTPException(status_code=500, detail=f"OAuth submit failed: {exc}") from exc
+    return admin_openai_codex_oauth_flow_status(flow_id, authorization)
+
+
 @app.get("/admin/llm/provider-keys", response_model=list[LlmProviderKeyOut])
 def admin_list_llm_provider_keys(
     authorization: str | None = Header(default=None),
@@ -2066,6 +2887,8 @@ def admin_list_llm_provider_keys(
                 auth_mode=r["auth_mode"] or "api_key",
                 project_id=cfg.get("project_id"),
                 location=cfg.get("location"),
+                account_email=cfg.get("account_email"),
+                transport=cfg.get("transport"),
                 enabled=bool(r["enabled"]),
                 is_primary=bool(r["is_primary"]),
                 default_model_code=r["default_model_code"],
@@ -2082,7 +2905,7 @@ def admin_upsert_llm_provider_key(
 ) -> LlmProviderKeyOut:
     _token, _admin = get_admin_auth(authorization)
     now = utc_now_iso()
-    provider = payload.provider.strip().lower()
+    provider = _normalize_provider_name(payload.provider)
     auth_mode = payload.auth_mode
     credential_raw = (payload.api_key or "").strip()
     config: dict[str, Any] = {}
@@ -2112,9 +2935,32 @@ def admin_upsert_llm_provider_key(
         except Exception as exc:
             raise _normalize_gemini_auth_error(exc) from exc
     else:
-        if not credential_raw:
-            raise HTTPException(status_code=400, detail="api_key is required")
-        auth_mode = "api_key"
+        if provider == "openai-codex":
+            if auth_mode != "oauth_token":
+                raise HTTPException(status_code=400, detail="openai-codex requires auth_mode=oauth_token")
+            if not credential_raw:
+                raise HTTPException(status_code=400, detail="OAuth access token is required")
+            transport = (payload.transport or "chatgpt_codex").strip()
+            default_base = "https://chatgpt.com/backend-api" if transport == "chatgpt_codex" else "https://api.openai.com/v1"
+            base_url = (payload.base_url or default_base).strip()
+            config = {
+                "account_email": payload.account_email,
+                "scopes_csv": payload.scopes_csv,
+                "transport": transport,
+                "base_url": base_url,
+            }
+            models, _msg = _validate_openai_codex_saved_credential(
+                credential_raw,
+                json.dumps(config),
+            )
+            _log(
+                f"openai_codex upsert_validate alias={payload.key_alias} transport={transport} "
+                f"base_url={base_url} models={len(models)}"
+            )
+        else:
+            if not credential_raw:
+                raise HTTPException(status_code=400, detail="api_key is required")
+            auth_mode = "api_key"
     with get_conn() as conn:
         if payload.is_primary:
             conn.execute("UPDATE llm_provider_keys SET is_primary = 0 WHERE provider = ?", (provider,))
@@ -2195,10 +3041,128 @@ def admin_upsert_llm_provider_key(
         auth_mode=row["auth_mode"] or "api_key",
         project_id=row_cfg.get("project_id"),
         location=row_cfg.get("location"),
+        account_email=row_cfg.get("account_email"),
+        transport=row_cfg.get("transport"),
         enabled=bool(row["enabled"]),
         is_primary=bool(row["is_primary"]),
         default_model_code=row["default_model_code"],
         updated_at=row["updated_at"],
+    )
+
+
+@app.delete("/admin/llm/provider-keys/{provider}/{key_alias}")
+def admin_delete_llm_provider_key(
+    provider: str,
+    key_alias: str,
+    authorization: str | None = Header(default=None),
+) -> dict[str, Any]:
+    _token, _admin = get_admin_auth(authorization)
+    normalized_provider = _normalize_provider_name(provider)
+    with get_conn() as conn:
+        row = conn.execute(
+            """
+            SELECT id FROM llm_provider_keys
+            WHERE provider = ? AND key_alias = ?
+            """,
+            (normalized_provider, key_alias),
+        ).fetchone()
+        if row is None:
+            raise HTTPException(status_code=404, detail="Provider key not found")
+        conn.execute(
+            """
+            DELETE FROM llm_provider_keys
+            WHERE id = ?
+            """,
+            (row["id"],),
+        )
+    return {"ok": True, "provider": normalized_provider, "key_alias": key_alias}
+
+
+@app.patch("/admin/llm/provider-keys/{provider}/{key_alias}", response_model=LlmProviderKeyOut)
+def admin_patch_llm_provider_key(
+    provider: str,
+    key_alias: str,
+    payload: LlmProviderKeyPatchRequest,
+    authorization: str | None = Header(default=None),
+) -> LlmProviderKeyOut:
+    _token, _admin = get_admin_auth(authorization)
+    normalized_provider = _normalize_provider_name(provider)
+    patch_data = payload.model_dump(exclude_unset=True)
+    now = utc_now_iso()
+    with get_conn() as conn:
+        row = conn.execute(
+            """
+            SELECT id, provider, key_alias, auth_mode, config_json, enabled, is_primary, default_model_code, updated_at
+            FROM llm_provider_keys
+            WHERE provider = ? AND key_alias = ?
+            """,
+            (normalized_provider, key_alias),
+        ).fetchone()
+        if row is None:
+            raise HTTPException(status_code=404, detail="Provider key not found")
+        if bool(patch_data.get("is_primary")):
+            conn.execute("UPDATE llm_provider_keys SET is_primary = 0 WHERE provider = ?", (normalized_provider,))
+        cfg = {}
+        if row["config_json"]:
+            try:
+                cfg = json.loads(row["config_json"])
+            except Exception:
+                cfg = {}
+        for cfg_key in ("project_id", "location", "account_email", "scopes_csv", "transport", "base_url"):
+            if cfg_key in patch_data:
+                cfg[cfg_key] = patch_data.get(cfg_key)
+        next_alias = patch_data.get("new_key_alias", row["key_alias"])
+        next_enabled = 1 if patch_data.get("enabled", bool(row["enabled"])) else 0
+        next_primary = 1 if patch_data.get("is_primary", bool(row["is_primary"])) else 0
+        next_default_model = patch_data.get("default_model_code", row["default_model_code"])
+        try:
+            conn.execute(
+                """
+                UPDATE llm_provider_keys
+                SET key_alias = ?, config_json = ?, enabled = ?, is_primary = ?, default_model_code = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (
+                    next_alias,
+                    json.dumps(cfg),
+                    next_enabled,
+                    next_primary,
+                    next_default_model,
+                    now,
+                    row["id"],
+                ),
+            )
+        except sqlite3.IntegrityError as exc:
+            raise HTTPException(status_code=409, detail="key_alias already exists for this provider") from exc
+        out = conn.execute(
+            """
+            SELECT id, provider, key_alias, auth_mode, config_json, enabled, is_primary, default_model_code, updated_at
+            FROM llm_provider_keys
+            WHERE id = ?
+            """,
+            (row["id"],),
+        ).fetchone()
+    if out is None:
+        raise HTTPException(status_code=500, detail="Failed to update provider key")
+    out_cfg = {}
+    if out["config_json"]:
+        try:
+            out_cfg = json.loads(out["config_json"])
+        except Exception:
+            out_cfg = {}
+    return LlmProviderKeyOut(
+        id=out["id"],
+        provider=out["provider"],
+        key_alias=out["key_alias"],
+        auth_mode=out["auth_mode"] or "api_key",
+        project_id=out_cfg.get("project_id"),
+        location=out_cfg.get("location"),
+        account_email=out_cfg.get("account_email"),
+        transport=out_cfg.get("transport"),
+        enabled=bool(out["enabled"]),
+        is_primary=bool(out["is_primary"]),
+        default_model_code=out["default_model_code"],
+        updated_at=out["updated_at"],
     )
 
 
