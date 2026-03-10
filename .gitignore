@@ -1,0 +1,18 @@
+# Python
+__pycache__/
+*.pyc
+backend/.venv/
+backend/notes.sqlite3
+
+# Node
+frontend/node_modules/
+frontend/dist/
+
+# Android / Gradle
+android/.gradle/
+android/local.properties
+android/**/build/
+
+# IDE
+.idea/
+.vscode/
