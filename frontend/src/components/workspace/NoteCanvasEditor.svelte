@@ -1,11 +1,13 @@
 <script>
   import { createEventDispatcher, tick } from 'svelte'
   import { fontCatalog, getFont, getRecommendedFonts, getTheme, noteFontThemes } from '../../lib/fontCatalog'
+  import { renderMarkdownPreview } from '../../lib/markdown'
 
   export let titleDraft = ''
   export let blocks = []
   export let noteMeta = { themeId: 'default-study' }
   export let selectedBlockId = ''
+  export let selectedBlockIds = []
   export let focusRequest = { key: 0, blockId: '', caret: 'end' }
   export let showRawMarkdown = false
   export let rawMarkdown = ''
@@ -13,29 +15,44 @@
   const dispatch = createEventDispatcher()
 
   const blockMenu = [
-    { type: 'heading', label: '/heading' },
-    { type: 'paragraph', label: '/text' },
-    { type: 'callout', label: '/callout' },
-    { type: 'toggle', label: '/toggle' },
-    { type: 'image', label: '/photo' },
-    { type: 'audio', label: '/audio segment' },
-    { type: 'ink', label: '/ink overlay' },
-    { type: 'math', label: '/equation' },
-    { type: 'ai_summary', label: '/ai summary' },
+    { id: 'heading', type: 'heading', label: '/heading', aliases: ['heading', 'title', '제목', '헤딩'], hint: 'Heading block' },
+    { id: 'paragraph', type: 'paragraph', label: '/text', aliases: ['text', 'paragraph', 'body', '본문', '텍스트'], hint: 'Paragraph block' },
+    { id: 'callout', type: 'callout', label: '/callout', aliases: ['callout', 'note', '콜아웃', '메모'], hint: 'Callout block' },
+    { id: 'toggle', type: 'toggle', label: '/toggle', aliases: ['toggle', '접기', '토글'], hint: 'Toggle block' },
+    { id: 'image', type: 'image', label: '/photo', aliases: ['photo', 'image', '사진', '이미지'], hint: 'Image block' },
+    { id: 'audio', type: 'audio', label: '/audio segment', aliases: ['audio', 'voice', '오디오', '음성'], hint: 'Audio block' },
+    { id: 'ink', type: 'ink', label: '/ink overlay', aliases: ['ink', 'draw', '필기', '잉크'], hint: 'Ink overlay block' },
+    { id: 'math', type: 'math', label: '/equation', aliases: ['equation', 'math', '수식'], hint: 'Math block' },
+    { id: 'ai_summary', type: 'ai_summary', label: '/ai summary', aliases: ['summary', 'ai', '요약', '정리'], hint: 'AI summary block' },
+    { id: 'h1', type: 'paragraph', label: '/h1', aliases: ['h1', 'head1', 'heading1', 'title1', '제목1', '헤드1'], insertText: '# ', hint: 'Markdown H1' },
+    { id: 'h2', type: 'paragraph', label: '/h2', aliases: ['h2', 'head2', 'heading2', 'title2', '제목2', '헤드2'], insertText: '## ', hint: 'Markdown H2' },
+    { id: 'h3', type: 'paragraph', label: '/h3', aliases: ['h3', 'head3', 'heading3', 'title3', '제목3', '헤드3'], insertText: '### ', hint: 'Markdown H3' },
+    { id: 'body1', type: 'paragraph', label: '/body1', aliases: ['body1', '본문1', '문단1'], insertText: '', hint: 'Plain paragraph' },
+    { id: 'body2', type: 'paragraph', label: '/body2', aliases: ['body2', '본문2', '문단2'], insertText: '> ', hint: 'Quote paragraph' },
+    { id: 'bullet', type: 'paragraph', label: '/bullet', aliases: ['bullet', 'list', '목록', '리스트'], insertText: '- ', hint: 'Bullet list' },
+    { id: 'code', type: 'paragraph', label: '/code', aliases: ['code', '코드', '코드블럭'], insertText: '```text\n\n```', caret: 8, hint: 'Code fence' },
   ]
 
   const quickActions = ['요약', '퀴즈 생성', '시험 포인트', '표로 정리', '연결 노트']
   let textareaRefs = {}
-  let slashState = { blockId: '', query: '', index: 0 }
+  let slashState = { blockId: '', query: '', index: 0, tokenStart: 0, tokenEnd: 0 }
   let appliedFocusKey = 0
   let editingBlockId = ''
+  let selectionDragActive = false
+  let selectionAnchorBlockId = ''
 
   $: activeBlock = blocks.find((block) => block.id === selectedBlockId) ?? blocks[0] ?? null
+  $: starterMenu = blockMenu.filter((item) => !item.insertText)
   $: recommendedFonts = getRecommendedFonts(activeBlock?.type ?? 'paragraph')
   $: themeId = noteMeta?.themeId ?? 'default-study'
   $: theme = getTheme(themeId)
   $: isEmptyCanvas = blocks.every((block) => !(block.text ?? '').trim())
-  $: slashCandidates = blockMenu.filter((item) => item.label.toLowerCase().includes(`/${slashState.query}`.toLowerCase()))
+  $: slashCandidates = blockMenu.filter((item) => {
+    if (!slashState.query) return true
+    const query = slashState.query.toLowerCase()
+    return [item.label.replace('/', ''), ...(item.aliases ?? []), item.hint ?? '']
+      .some((term) => term.toLowerCase().includes(query))
+  })
   $: if (focusRequest?.blockId && focusRequest?.key && focusRequest.key !== appliedFocusKey) {
     applyFocusRequest(focusRequest)
   }
@@ -54,59 +71,15 @@
     if (!node) return
     requestAnimationFrame(() => {
       node.focus()
-      const pos = request.caret === 'start' ? 0 : node.value.length
+      const pos =
+        request.caret === 'start'
+          ? 0
+          : request.caret === 'end'
+            ? node.value.length
+            : Math.max(0, Math.min(Number(request.caret) || node.value.length, node.value.length))
       node.setSelectionRange(pos, pos)
       autoResize(node)
     })
-  }
-
-  function escapeHtml(text = '') {
-    return text
-      .replaceAll('&', '&amp;')
-      .replaceAll('<', '&lt;')
-      .replaceAll('>', '&gt;')
-  }
-
-  function renderInlineMarkdown(text = '') {
-    let html = escapeHtml(text)
-    html = html.replace(/`([^`]+)`/g, '<code>$1</code>')
-    html = html.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
-    html = html.replace(/\*([^*]+)\*/g, '<em>$1</em>')
-    html = html.replace(/\$([^$]+)\$/g, '<span class="md-math">$1</span>')
-    return html
-  }
-
-  function renderMarkdownPreview(text = '') {
-    const trimmed = text.trim()
-    if (!trimmed) return ''
-
-    const lines = text.split('\n')
-    if (lines.every((line) => /^[-*+]\s+/.test(line.trim()))) {
-      return `<ul>${lines
-        .map((line) => `<li>${renderInlineMarkdown(line.replace(/^[-*+]\s+/, ''))}</li>`)
-        .join('')}</ul>`
-    }
-
-    const heading = trimmed.match(/^(#{1,6})\s+(.+)$/)
-    if (heading) {
-      const level = Math.min(heading[1].length, 6)
-      return `<div class="md-heading md-h${level}">${renderInlineMarkdown(heading[2])}</div>`
-    }
-
-    const quote = trimmed.match(/^>\s+(.+)$/)
-    if (quote) {
-      return `<blockquote>${renderInlineMarkdown(quote[1])}</blockquote>`
-    }
-
-    const fenced = text.match(/^```([\s\S]*?)```$/)
-    if (fenced) {
-      return `<pre><code>${escapeHtml(fenced[1].trim())}</code></pre>`
-    }
-
-    return text
-      .split('\n')
-      .map((line) => `<p>${line.trim() ? renderInlineMarkdown(line) : '<br>'}</p>`)
-      .join('')
   }
 
   async function startEditing(blockId) {
@@ -126,13 +99,17 @@
     const beforeCaret = value.slice(0, selectionStart)
     const match = beforeCaret.match(/(?:^|\s)\/([^\s/]*)$/)
     if (!match) {
-      slashState = { blockId: '', query: '', index: 0 }
+      slashState = { blockId: '', query: '', index: 0, tokenStart: 0, tokenEnd: 0 }
       return
     }
+    const matchText = match[0] ?? ''
+    const tokenStart = beforeCaret.length - matchText.length + (matchText.startsWith(' ') ? 1 : 0)
     slashState = {
       blockId,
       query: match[1] ?? '',
       index: 0,
+      tokenStart,
+      tokenEnd: selectionStart,
     }
   }
 
@@ -141,17 +118,20 @@
     updateSlashState(block.id, value, selectionStart)
   }
 
-  function applySlashCommand(type) {
+  function applySlashCommand(command) {
     if (!slashState.blockId) return
     const target = blocks.find((block) => block.id === slashState.blockId)
     if (!target) return
-    const trimmed = (target.text ?? '').trim()
-    if (!trimmed || trimmed.startsWith('/')) {
-      dispatch('changeblocktype', { blockId: target.id, type, text: '' })
-    } else {
-      dispatch('insertblockafter', { blockId: target.id, type })
-    }
-    slashState = { blockId: '', query: '', index: 0 }
+    const beforeToken = (target.text ?? '').slice(0, slashState.tokenStart)
+    const afterToken = (target.text ?? '').slice(slashState.tokenEnd)
+    const cleanedText = `${beforeToken}${afterToken}`
+    dispatch('applyslashcommand', {
+      blockId: target.id,
+      command,
+      cleanedText,
+      hasMeaningfulText: cleanedText.trim().length > 0,
+    })
+    slashState = { blockId: '', query: '', index: 0, tokenStart: 0, tokenEnd: 0 }
   }
 
   function updateBlock(blockId, patch) {
@@ -176,7 +156,7 @@
       editingBlockId = ''
     }
     if (slashState.blockId === blockId) {
-      slashState = { blockId: '', query: '', index: 0 }
+      slashState = { blockId: '', query: '', index: 0, tokenStart: 0, tokenEnd: 0 }
     }
   }
 
@@ -185,6 +165,7 @@
     const value = node.value ?? ''
     const start = node.selectionStart ?? 0
     const end = node.selectionEnd ?? 0
+    const isFencedCodeBlock = value.trimStart().startsWith('```')
 
     if (slashState.blockId === block.id && slashCandidates.length > 0) {
       if (event.key === 'ArrowDown') {
@@ -200,16 +181,19 @@
       if (event.key === 'Enter') {
         event.preventDefault()
         const activeCandidate = slashCandidates[Math.min(slashState.index, slashCandidates.length - 1)]
-        if (activeCandidate) applySlashCommand(activeCandidate.type)
+        if (activeCandidate) applySlashCommand(activeCandidate)
         return
       }
       if (event.key === 'Escape') {
-        slashState = { blockId: '', query: '', index: 0 }
+        slashState = { blockId: '', query: '', index: 0, tokenStart: 0, tokenEnd: 0 }
         return
       }
     }
 
     if (event.key === 'Enter' && !event.shiftKey) {
+      if (isFencedCodeBlock) {
+        return
+      }
       event.preventDefault()
       dispatch('splitblock', {
         blockId: block.id,
@@ -236,7 +220,42 @@
       dispatch('movefocus', { blockId: block.id, direction: 'down' })
     }
   }
+
+  function getBlockRangeIds(fromId, toId) {
+    const fromIndex = blocks.findIndex((block) => block.id === fromId)
+    const toIndex = blocks.findIndex((block) => block.id === toId)
+    if (fromIndex === -1 || toIndex === -1) return [toId]
+    const [startIndex, endIndex] = fromIndex <= toIndex ? [fromIndex, toIndex] : [toIndex, fromIndex]
+    return blocks.slice(startIndex, endIndex + 1).map((block) => block.id)
+  }
+
+  function beginBlockSelection(blockId, event) {
+    if (event.button !== 0) return
+    if (event.target.closest('textarea, select, input')) return
+    event.preventDefault()
+    selectionDragActive = true
+    selectionAnchorBlockId = event.shiftKey && selectedBlockIds.length > 0 ? selectedBlockIds[0] : blockId
+    dispatch('selectblocks', {
+      blockIds: getBlockRangeIds(selectionAnchorBlockId, blockId),
+      primaryBlockId: blockId,
+    })
+  }
+
+  function extendBlockSelection(blockId) {
+    if (!selectionDragActive) return
+    dispatch('selectblocks', {
+      blockIds: getBlockRangeIds(selectionAnchorBlockId, blockId),
+      primaryBlockId: blockId,
+    })
+  }
+
+  function endBlockSelection() {
+    selectionDragActive = false
+    selectionAnchorBlockId = ''
+  }
 </script>
+
+<svelte:window on:mouseup={endBlockSelection} />
 
 <section class="note-canvas-shell">
   <div class="note-canvas-topbar">
@@ -302,7 +321,7 @@
       />
       {#if isEmptyCanvas}
         <div class="slash-menu-row">
-          {#each blockMenu as item}
+          {#each starterMenu as item}
             <button type="button" class="slash-chip" on:click={() => dispatch('addblock', { type: item.type })}>
               {item.label}
             </button>
@@ -314,8 +333,10 @@
     <div class="canvas-block-list">
         {#each blocks as block (block.id)}
         <div
-          class:selected={block.id === activeBlock?.id}
+          class:selected={selectedBlockIds.includes(block.id)}
           class={`canvas-edit-block canvas-edit-${block.type}`}
+          on:mousedown={(event) => beginBlockSelection(block.id, event)}
+          on:mouseenter={() => extendBlockSelection(block.id)}
         >
           <div class="canvas-block-toolbar">
             {#if editingBlockId === block.id || selectedBlockId === block.id}
@@ -377,9 +398,10 @@
                   type="button"
                   class:active={index === slashState.index}
                   class="slash-chip compact slash-menu-item"
-                  on:click={() => applySlashCommand(item.type)}
+                  on:click={() => applySlashCommand(item)}
                 >
-                  {item.label}
+                  <span>{item.label}</span>
+                  <small>{item.hint}</small>
                 </button>
               {/each}
             </div>

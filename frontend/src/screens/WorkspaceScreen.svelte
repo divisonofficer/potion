@@ -1,4 +1,5 @@
 <script>
+  import { onMount } from 'svelte'
   import WorkspaceSidebar from '../components/workspace/WorkspaceSidebar.svelte'
   import WorkspaceHeader from '../components/workspace/WorkspaceHeader.svelte'
   import NotesRail from '../components/workspace/NotesRail.svelte'
@@ -18,6 +19,7 @@
   let noteMeta = { themeId: 'default-study' }
   let blocks = []
   let selectedBlockId = ''
+  let selectedBlockIds = []
   let focusRequest = { key: 0, blockId: '', caret: 'end' }
   let showRawMarkdown = false
   let newTitle = ''
@@ -27,9 +29,22 @@
   let taskType = 'add'
   let taskInput = ''
   let lastTask = null
+  let showNotesRail = true
+  let showAgentPanel = true
+  let isComposerOpen = false
+  let composerFocusToken = 0
 
   export let me = null
   export let onLogout = async () => {}
+
+  function setBlockSelection(blockId = '', blockIds = blockId ? [blockId] : []) {
+    selectedBlockId = blockId
+    selectedBlockIds = blockIds
+  }
+
+  function isEditableTarget(target) {
+    return target instanceof HTMLElement && !!target.closest('textarea, input, select, [contenteditable="true"]')
+  }
 
   async function loadNotes() {
     const res = await fetch(apiUrl('/notes'))
@@ -54,7 +69,7 @@
     markdownDraft = active.current_markdown
     noteMeta = active.note_meta ?? { themeId: 'default-study' }
     blocks = parseMarkdownToBlocks(active.current_markdown, noteMeta)
-    selectedBlockId = blocks[0]?.id ?? ''
+    setBlockSelection(blocks[0]?.id ?? '')
     focusRequest = { key: Date.now(), blockId: blocks[0]?.id ?? '', caret: 'end' }
     await loadNoteExtras(active.id)
   }
@@ -98,7 +113,7 @@
     active = await res.json()
     noteMeta = active.note_meta ?? noteMeta
     blocks = parseMarkdownToBlocks(active.current_markdown, noteMeta)
-    selectedBlockId = blocks[0]?.id ?? ''
+    setBlockSelection(blocks[0]?.id ?? '')
     await loadNotes()
     await loadNoteExtras(active.id)
   }
@@ -111,7 +126,7 @@
   function addBlock(type) {
     const block = createBlock(type, noteMeta)
     blocks = [...blocks, block]
-    selectedBlockId = block.id
+    setBlockSelection(block.id)
     focusRequest = { key: Date.now(), blockId: block.id, caret: 'start' }
     markdownDraft = serializeBlocksToMarkdown(blocks)
   }
@@ -124,8 +139,21 @@
       return
     }
     blocks = [...blocks.slice(0, index + 1), block, ...blocks.slice(index + 1)]
-    selectedBlockId = block.id
+    setBlockSelection(block.id)
     focusRequest = { key: Date.now(), blockId: block.id, caret: 'start' }
+    markdownDraft = serializeBlocksToMarkdown(blocks)
+  }
+
+  function insertConfiguredBlockAfter(blockId, type, { text = '', caret = 'start' } = {}) {
+    const block = { ...createBlock(type, noteMeta), text }
+    const index = blocks.findIndex((item) => item.id === blockId)
+    if (index === -1) {
+      blocks = [...blocks, block]
+    } else {
+      blocks = [...blocks.slice(0, index + 1), block, ...blocks.slice(index + 1)]
+    }
+    setBlockSelection(block.id)
+    focusRequest = { key: Date.now(), blockId: block.id, caret }
     markdownDraft = serializeBlocksToMarkdown(blocks)
   }
 
@@ -140,9 +168,35 @@
           }
         : block
     )
-    selectedBlockId = blockId
+    setBlockSelection(blockId)
     focusRequest = { key: Date.now(), blockId, caret: 'start' }
     markdownDraft = serializeBlocksToMarkdown(blocks)
+  }
+
+  function applySlashCommand(blockId, command, cleanedText, hasMeaningfulText) {
+    const nextType = command.type ?? 'paragraph'
+    const nextText = command.insertText ?? ''
+    const nextCaret = command.caret ?? 'end'
+
+    if (!hasMeaningfulText) {
+      blocks = blocks.map((block) =>
+        block.id === blockId
+          ? {
+              ...block,
+              type: nextType,
+              fontToken: getDefaultFontTokenForBlock(nextType, noteMeta),
+              text: nextText,
+            }
+          : block
+      )
+      setBlockSelection(blockId)
+      focusRequest = { key: Date.now(), blockId, caret: nextCaret }
+      markdownDraft = serializeBlocksToMarkdown(blocks)
+      return
+    }
+
+    updateBlock(blockId, { text: cleanedText })
+    insertConfiguredBlockAfter(blockId, nextType, { text: nextText, caret: nextCaret })
   }
 
   function splitBlock(blockId, beforeText, afterText) {
@@ -160,7 +214,7 @@
       nextBlock,
       ...blocks.slice(index + 1),
     ]
-    selectedBlockId = nextBlock.id
+    setBlockSelection(nextBlock.id)
     focusRequest = { key: Date.now(), blockId: nextBlock.id, caret: 'start' }
     markdownDraft = serializeBlocksToMarkdown(blocks)
   }
@@ -168,7 +222,7 @@
   function deleteBlock(blockId, focusDirection = 'prev') {
     if (blocks.length <= 1) {
       blocks = blocks.map((block) => (block.id === blockId ? { ...block, text: '' } : block))
-      selectedBlockId = blockId
+      setBlockSelection(blockId)
       focusRequest = { key: Date.now(), blockId, caret: 'start' }
       markdownDraft = serializeBlocksToMarkdown(blocks)
       return
@@ -180,8 +234,8 @@
         ? blocks[Math.min(index + 1, blocks.length - 1)]
         : blocks[Math.max(index - 1, 0)]
     blocks = blocks.filter((block) => block.id !== blockId)
-    selectedBlockId = nextFocusBlock?.id ?? blocks[0]?.id ?? ''
-    focusRequest = { key: Date.now(), blockId: selectedBlockId, caret: focusDirection === 'next' ? 'start' : 'end' }
+    setBlockSelection(nextFocusBlock?.id ?? blocks[0]?.id ?? '')
+    focusRequest = { key: Date.now(), blockId: nextFocusBlock?.id ?? blocks[0]?.id ?? '', caret: focusDirection === 'next' ? 'start' : 'end' }
     markdownDraft = serializeBlocksToMarkdown(blocks)
   }
 
@@ -190,7 +244,7 @@
     if (index === -1) return
     const target = direction === 'down' ? blocks[index + 1] : blocks[index - 1]
     if (!target) return
-    selectedBlockId = target.id
+    setBlockSelection(target.id)
     focusRequest = { key: Date.now(), blockId: target.id, caret: direction === 'down' ? 'start' : 'end' }
   }
 
@@ -211,7 +265,48 @@
   }
 
   function selectBlock(blockId) {
-    selectedBlockId = blockId
+    setBlockSelection(blockId)
+  }
+
+  function selectBlocks(blockIds, primaryBlockId) {
+    selectedBlockId = primaryBlockId
+    selectedBlockIds = blockIds
+  }
+
+  async function copySelectedBlocks() {
+    if (selectedBlockIds.length === 0) return
+    const blockSet = new Set(selectedBlockIds)
+    const markdown = serializeBlocksToMarkdown(blocks.filter((block) => blockSet.has(block.id)))
+    if (!markdown) return
+    try {
+      await navigator.clipboard.writeText(markdown)
+    } catch {
+      // Ignore clipboard failures in unsupported contexts.
+    }
+  }
+
+  function deleteSelectedBlocks() {
+    if (selectedBlockIds.length === 0) return
+    if (selectedBlockIds.length === 1) {
+      deleteBlock(selectedBlockIds[0], 'prev')
+      return
+    }
+    const blockSet = new Set(selectedBlockIds)
+    const remainingBlocks = blocks.filter((block) => !blockSet.has(block.id))
+    if (remainingBlocks.length === 0) {
+      const fallback = createBlock('paragraph', noteMeta)
+      blocks = [fallback]
+      setBlockSelection(fallback.id)
+      focusRequest = { key: Date.now(), blockId: fallback.id, caret: 'start' }
+      markdownDraft = serializeBlocksToMarkdown(blocks)
+      return
+    }
+    const firstSelectedIndex = blocks.findIndex((block) => blockSet.has(block.id))
+    const focusBlock = remainingBlocks[Math.max(0, Math.min(firstSelectedIndex - 1, remainingBlocks.length - 1))]
+    blocks = remainingBlocks
+    setBlockSelection(focusBlock?.id ?? '')
+    focusRequest = { key: Date.now(), blockId: focusBlock?.id ?? '', caret: 'end' }
+    markdownDraft = serializeBlocksToMarkdown(blocks)
   }
 
   async function uploadAsset(event) {
@@ -240,7 +335,46 @@
     })
     if (!res.ok) return
     lastTask = await res.json()
+    isComposerOpen = false
   }
+
+  function openComposer() {
+    isComposerOpen = true
+    composerFocusToken = Date.now()
+  }
+
+  function toggleComposer(forceOpen = !isComposerOpen) {
+    isComposerOpen = forceOpen
+    if (forceOpen) {
+      composerFocusToken = Date.now()
+    }
+  }
+
+  onMount(() => {
+    const handleKeydown = (event) => {
+      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'c' && selectedBlockIds.length > 0 && !isEditableTarget(event.target)) {
+        event.preventDefault()
+        copySelectedBlocks()
+        return
+      }
+      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'f') {
+        event.preventDefault()
+        openComposer()
+        return
+      }
+      if ((event.key === 'Backspace' || event.key === 'Delete') && selectedBlockIds.length > 0 && !isEditableTarget(event.target)) {
+        event.preventDefault()
+        deleteSelectedBlocks()
+        return
+      }
+      if (event.key === 'Escape' && isComposerOpen) {
+        isComposerOpen = false
+      }
+    }
+
+    window.addEventListener('keydown', handleKeydown)
+    return () => window.removeEventListener('keydown', handleKeydown)
+  })
 
   loadNotes()
 </script>
@@ -252,20 +386,34 @@
     <main class="workspace-main">
       <WorkspaceHeader {me} {onLogout} />
 
-      <section class="workspace-content">
-        <NotesRail
-          {notes}
-          {active}
-          bind:newTitle
-          onCreateNote={createNote}
-          onSelectNote={selectNote}
-        />
+      <section class={`workspace-content ${showNotesRail ? '' : 'left-collapsed'} ${showAgentPanel ? '' : 'right-collapsed'}`}>
+        <div class={`panel-drawer panel-drawer-left ${showNotesRail ? 'is-open' : 'is-collapsed'}`}>
+          <button
+            type="button"
+            class={`panel-tab-toggle panel-tab-toggle-left ${showNotesRail ? 'is-open' : ''}`}
+            on:click={() => (showNotesRail = !showNotesRail)}
+            aria-label={showNotesRail ? 'Close notes panel' : 'Open notes panel'}
+          >
+            <span class="panel-tab-icon">{showNotesRail ? '‹' : '›'}</span>
+            <span class="panel-tab-label">Notes</span>
+          </button>
+          <div class="panel-drawer-body">
+            <NotesRail
+              {notes}
+              {active}
+              bind:newTitle
+              onCreateNote={createNote}
+              onSelectNote={selectNote}
+            />
+          </div>
+        </div>
 
         <NoteCanvasEditor
           bind:titleDraft
           {blocks}
           {noteMeta}
           {selectedBlockId}
+          {selectedBlockIds}
           {focusRequest}
           {showRawMarkdown}
           rawMarkdown={markdownDraft}
@@ -274,24 +422,67 @@
           on:addblock={(event) => addBlock(event.detail.type)}
           on:insertblockafter={(event) => insertBlockAfter(event.detail.blockId, event.detail.type)}
           on:changeblocktype={(event) => changeBlockType(event.detail.blockId, event.detail.type, event.detail.text ?? null)}
+          on:applyslashcommand={(event) =>
+            applySlashCommand(
+              event.detail.blockId,
+              event.detail.command,
+              event.detail.cleanedText,
+              event.detail.hasMeaningfulText
+            )}
           on:splitblock={(event) => splitBlock(event.detail.blockId, event.detail.beforeText, event.detail.afterText)}
           on:deleteblock={(event) => deleteBlock(event.detail.blockId, event.detail.focusDirection)}
           on:movefocus={(event) => moveFocus(event.detail.blockId, event.detail.direction)}
           on:applytheme={(event) => applyTheme(event.detail.themeId)}
           on:selectblock={(event) => selectBlock(event.detail.blockId)}
+          on:selectblocks={(event) => selectBlocks(event.detail.blockIds, event.detail.primaryBlockId)}
           on:togglerawmarkdown={() => (showRawMarkdown = !showRawMarkdown)}
         />
 
-        <AgentPanel
-          {active}
-          {assets}
-          {history}
-          onUploadAsset={uploadAsset}
-          {lastTask}
-        />
+        <div class={`panel-drawer panel-drawer-right ${showAgentPanel ? 'is-open' : 'is-collapsed'}`}>
+          {#if !showAgentPanel}
+            <button
+              type="button"
+              class="panel-tab-toggle panel-tab-toggle-right"
+              on:click={() => (showAgentPanel = true)}
+              aria-label="Open agent panel"
+            >
+              <span class="panel-tab-label">Agent</span>
+              <span class="panel-tab-icon">‹</span>
+            </button>
+          {/if}
+          <div class="panel-drawer-body">
+            {#if showAgentPanel}
+              <div class="panel-inline-actions panel-inline-actions-right">
+                <button
+                  type="button"
+                  class="panel-inline-close"
+                  on:click={() => (showAgentPanel = false)}
+                  aria-label="Close agent panel"
+                >
+                  <span>Agent</span>
+                  <span class="panel-tab-icon">›</span>
+                </button>
+              </div>
+            {/if}
+            <AgentPanel
+              {active}
+              {assets}
+              {history}
+              onUploadAsset={uploadAsset}
+              {lastTask}
+            />
+          </div>
+        </div>
       </section>
 
-      <FloatingAgentComposer bind:taskType bind:prompt={taskInput} onSubmit={runTask} />
+      <FloatingAgentComposer
+        bind:taskType
+        bind:prompt={taskInput}
+        isOpen={isComposerOpen}
+        focusToken={composerFocusToken}
+        onToggle={toggleComposer}
+        onSubmit={runTask}
+      />
     </main>
   </div>
 </div>

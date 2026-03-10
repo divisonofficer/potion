@@ -209,8 +209,11 @@
   let loadedForToken = ''
   let lastProvider = 'gemini'
   let routeSearch = ''
+  let routeNodeInput = ''
   let selectedFeatureCode = ''
   let routeParentCode = ''
+  let adminTab = 'users'
+  const ADMIN_TABS = ['users', 'llm-auth', 'routing']
   let routeValues = {
     display_name: '',
     provider: 'gemini',
@@ -396,8 +399,20 @@
       })
   }
 
+  function sanitizeFeatureCode(code) {
+    return toStr(code).trim().replace(/\s+/g, '')
+  }
+
+  function selectOrCreateFeatureNode(code) {
+    const clean = sanitizeFeatureCode(code)
+    if (!clean) return
+    routeNodeInput = clean
+    selectFeatureNode(clean)
+  }
+
   function selectFeatureNode(code) {
     selectedFeatureCode = code
+    routeNodeInput = code
     const route = getRouteByCode(code)
     const meta = parseRouteMeta(route?.notes)
     const effective = computeEffectiveConfig(code)
@@ -983,6 +998,14 @@
     modelInput.provider = keyInput.provider
     modelInput.model_code = modelCode
     featureInput.model_code = modelCode
+    if (selectedFeatureCode) {
+      routeOverrides.model_code = true
+      routeValues.model_code = modelCode
+      if (!routeOverrides.provider) {
+        routeOverrides.provider = true
+        routeValues.provider = keyInput.provider
+      }
+    }
   }
 
   function formatPrice(value, source) {
@@ -1058,6 +1081,12 @@
   }
 
   onMount(async () => {
+    if (typeof window !== 'undefined') {
+      const tabParam = new URLSearchParams(window.location.search).get('tab')
+      if (tabParam && ADMIN_TABS.includes(tabParam)) {
+        adminTab = tabParam
+      }
+    }
     if (token && me?.role === 'admin') {
       loadedForToken = token
       await loadAdminData()
@@ -1075,8 +1104,18 @@
   })
 
   onMount(() => {
+    const onPopState = () => {
+      const tabParam = new URLSearchParams(window.location.search).get('tab')
+      if (tabParam && ADMIN_TABS.includes(tabParam)) {
+        adminTab = tabParam
+      } else {
+        adminTab = 'users'
+      }
+    }
+    window.addEventListener('popstate', onPopState)
     return () => {
       stopCodexPolling()
+      window.removeEventListener('popstate', onPopState)
     }
   })
 
@@ -1122,6 +1161,32 @@
     }
   }
 
+  $: if (typeof window !== 'undefined' && ADMIN_TABS.includes(adminTab)) {
+    const params = new URLSearchParams(window.location.search)
+    if (params.get('tab') !== adminTab) {
+      params.set('tab', adminTab)
+      const query = params.toString()
+      const next = `${window.location.pathname}${query ? `?${query}` : ''}${window.location.hash || ''}`
+      window.history.replaceState({}, '', next)
+    }
+  }
+
+  $: {
+    if (!featureRoutes || featureRoutes.length === 0) {
+      selectedFeatureCode = ''
+    } else {
+      const exists = selectedFeatureCode && listRouteTreeNodes().some((n) => n.code === selectedFeatureCode)
+      const editingUnsaved = selectedFeatureCode && sanitizeFeatureCode(selectedFeatureCode) === sanitizeFeatureCode(routeNodeInput) && !exists
+      if (!editingUnsaved && !exists) {
+        const firstRoute = [...featureRoutes].sort((a, b) => a.feature_code.localeCompare(b.feature_code))[0]
+        if (firstRoute?.feature_code) {
+          selectFeatureNode(firstRoute.feature_code)
+          routeNodeInput = firstRoute.feature_code
+        }
+      }
+    }
+  }
+
 </script>
 
 <div class="workspace-page" style="overflow-y:auto;overflow-x:hidden;">
@@ -1144,8 +1209,19 @@
           <div class="auth-error">{authError}</div>
         </section>
       {:else}
-        <section class="workspace-content" style="grid-template-columns:minmax(0,1fr) minmax(0,1fr);min-height:auto;overflow:auto;overflow-x:hidden;align-content:start;">
-          <section class="pane" style="padding:14px;min-width:0;">
+        <div class="admin-tabbar">
+          <button class={`admin-tab focusable ${adminTab === 'users' ? 'is-active' : ''}`} type="button" on:click={() => (adminTab = 'users')}>
+            Users
+          </button>
+          <button class={`admin-tab focusable ${adminTab === 'llm-auth' ? 'is-active' : ''}`} type="button" on:click={() => (adminTab = 'llm-auth')}>
+            LLM Auth
+          </button>
+          <button class={`admin-tab focusable ${adminTab === 'routing' ? 'is-active' : ''}`} type="button" on:click={() => (adminTab = 'routing')}>
+            Feature Routing
+          </button>
+        </div>
+        <section class="workspace-content" style="grid-template-columns:minmax(0,1fr);min-height:auto;overflow:auto;overflow-x:hidden;align-content:start;">
+          <section class="pane" style={`padding:14px;min-width:0;display:${adminTab === 'users' ? 'block' : 'none'};`}>
             <h3 style="margin:0 0 10px;">Users</h3>
             <div style="display:grid;grid-template-columns:1.2fr 1fr 0.7fr 0.9fr auto;gap:8px;margin-bottom:10px;">
               <input class="field" placeholder="email" bind:value={newUser.email} />
@@ -1184,7 +1260,8 @@
             </div>
           </section>
 
-          <section class="pane" style="padding:14px;min-width:0;">
+          <section class="pane" style={`padding:14px;min-width:0;display:${adminTab === 'users' ? 'none' : 'block'};`}>
+            {#if adminTab === 'llm-auth'}
             <h3 style="margin:0 0 10px;">LLM Authentication Strategy</h3>
             <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px;margin-bottom:8px;">
               <select class="field" bind:value={authStrategy.provider_family} on:change={onProviderFamilyChange}>
@@ -1435,41 +1512,168 @@
                 </div>
               {/each}
             </div>
+            {/if}
 
+            {#if adminTab === 'routing'}
             <h4 style="margin:14px 0 8px;">Feature Model Routing</h4>
-            <div style="display:grid;grid-template-columns:1fr 1fr 1fr auto;gap:8px;margin-bottom:8px;">
-              <input class="field" placeholder="feature_code (e.g. note_summarize)" bind:value={featureInput.feature_code} />
-              <input class="field" placeholder="display name" bind:value={featureInput.display_name} />
-              <select class="field" bind:value={featureInput.provider}><option>gemini</option><option>openai-codex</option><option>gpt</option><option>claude</option><option>llama</option><option>lamma</option></select>
-              <button class="btn-dark focusable" type="button" on:click={saveFeatureRoute}>Save Route</button>
-            </div>
-            <div style="display:grid;grid-template-columns:1.2fr 1fr 1fr 1fr;gap:8px;margin-bottom:8px;">
-              <input class="field" placeholder="model code" bind:value={featureInput.model_code} />
-              <input class="field" placeholder="key alias (optional)" bind:value={featureInput.key_alias} />
-              <input class="field" placeholder="fallback provider (optional)" bind:value={featureInput.fallback_provider} />
-              <input class="field" placeholder="fallback model code (optional)" bind:value={featureInput.fallback_model_code} />
-            </div>
-            <div style="display:grid;grid-template-columns:1fr 1fr 1fr auto;gap:8px;margin-bottom:8px;">
-              <input class="field" placeholder="temperature" bind:value={featureInput.temperature} />
-              <input class="field" placeholder="max output tokens" bind:value={featureInput.max_output_tokens} />
-              <input class="field" placeholder="daily budget usd" bind:value={featureInput.cost_budget_daily_usd} />
+            <div style="display:grid;grid-template-columns:1fr auto auto;gap:8px;margin-bottom:8px;">
+              <input
+                class="field"
+                placeholder="feature code (e.g. agent.search.rewrite)"
+                bind:value={routeNodeInput}
+              />
+              <button class="ghost-btn focusable" type="button" on:click={() => selectOrCreateFeatureNode(routeNodeInput)}>Select/Create</button>
               <button class="ghost-btn focusable" type="button" on:click={resetFeatureRoutes}>Reset Defaults</button>
             </div>
-            <div style="display:grid;grid-template-columns:1fr auto;gap:8px;margin-bottom:8px;">
-              <input class="field" placeholder="notes" bind:value={featureInput.notes} />
-              <label class="user-chip" style="height:40px;justify-content:center;gap:8px;">
-                <input type="checkbox" bind:checked={featureInput.enabled} />
-                enabled
-              </label>
-            </div>
-            <div class="queue-list" style="max-height:180px;">
-              {#each featureRoutes as r}
-                <div class="queue-item" style="grid-template-columns:1fr auto;">
-                  <div>{r.feature_code} -> {r.provider}/{r.model_code} ({r.enabled ? 'on' : 'off'})</div>
-                  <button class="icon-btn focusable" type="button" on:click={() => deleteFeatureRoute(r.feature_code)} aria-label="delete route">×</button>
+            <div style="display:grid;grid-template-columns:minmax(0,0.42fr) minmax(0,0.58fr);gap:10px;">
+              <section style="border:1px solid var(--border-soft);border-radius:16px;padding:10px;min-width:0;background:rgba(255,255,255,0.36);">
+                <div style="font-weight:700;margin-bottom:8px;">Route Tree</div>
+                <input class="field" placeholder="search route" bind:value={routeSearch} style="margin-bottom:8px;" />
+                <div class="queue-list" style="max-height:360px;">
+                  {#each listRouteTreeNodes() as node}
+                    <button
+                      class={`ghost-btn focusable ${selectedFeatureCode === node.code ? 'active-provider' : ''}`}
+                      type="button"
+                      style={`width:100%;justify-content:flex-start;padding-left:${10 + node.depth * 14}px;display:flex;gap:8px;align-items:center;`}
+                      on:click={() => selectFeatureNode(node.code)}
+                    >
+                      <span style={`width:8px;height:8px;border-radius:999px;display:inline-block;background:${node.disabled ? '#b45309' : (node.has_override ? '#1f3b8f' : '#9ca3af')};`}></span>
+                      <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:100%;">{node.code}</span>
+                    </button>
+                  {/each}
                 </div>
-              {/each}
+              </section>
+
+              <section style="border:1px solid var(--border-soft);border-radius:16px;padding:10px;min-width:0;background:rgba(255,255,255,0.36);">
+                {#if selectedFeatureCode}
+                  {@const effective = computeEffectiveConfig(selectedFeatureCode)}
+                  <div style="display:grid;grid-template-columns:1fr auto auto;gap:8px;align-items:center;margin-bottom:8px;">
+                    <input class="field" value={selectedFeatureCode} readonly />
+                    <input class="field" placeholder="inherits from (optional)" bind:value={routeParentCode} />
+                    <button class="icon-btn focusable" type="button" aria-label="delete route" on:click={() => deleteFeatureRoute(selectedFeatureCode)}>×</button>
+                  </div>
+
+                  <div class="admin-msg" style="margin-bottom:8px;">
+                    Chain: {effective.chain.join(' -> ')}
+                  </div>
+
+                  <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;">
+                    <label class="user-chip" style="justify-content:space-between;height:40px;">
+                      display_name
+                      <input type="checkbox" checked={routeOverrides.display_name} on:change={(e) => toggleRouteOverride('display_name', e.currentTarget.checked)} />
+                    </label>
+                    <input class="field" bind:value={routeValues.display_name} disabled={!routeOverrides.display_name} placeholder={`source: ${effective.sources.display_name || 'default'}`} />
+
+                    <label class="user-chip" style="justify-content:space-between;height:40px;">
+                      provider
+                      <input type="checkbox" checked={routeOverrides.provider} on:change={(e) => toggleRouteOverride('provider', e.currentTarget.checked)} />
+                    </label>
+                    <select class="field" bind:value={routeValues.provider} disabled={!routeOverrides.provider}>
+                      <option>gemini</option><option>openai-codex</option><option>gpt</option><option>claude</option><option>llama</option><option>lamma</option>
+                    </select>
+
+                    <label class="user-chip" style="justify-content:space-between;height:40px;">
+                      model_code
+                      <input type="checkbox" checked={routeOverrides.model_code} on:change={(e) => toggleRouteOverride('model_code', e.currentTarget.checked)} />
+                    </label>
+                    {#if modelCatalogCodes.length > 0}
+                      <select class="field" bind:value={routeValues.model_code} disabled={!routeOverrides.model_code}>
+                        <option value="" disabled>Select model from loaded catalog</option>
+                        {#each modelCatalogCodes as code}
+                          <option value={code}>{code}</option>
+                        {/each}
+                      </select>
+                    {:else}
+                      <input class="field" bind:value={routeValues.model_code} disabled={!routeOverrides.model_code} placeholder={`source: ${effective.sources.model_code || 'default'}`} />
+                    {/if}
+
+                    <label class="user-chip" style="justify-content:space-between;height:40px;">
+                      key_alias
+                      <input type="checkbox" checked={routeOverrides.key_alias} on:change={(e) => toggleRouteOverride('key_alias', e.currentTarget.checked)} />
+                    </label>
+                    <input class="field" bind:value={routeValues.key_alias} disabled={!routeOverrides.key_alias} placeholder={`source: ${effective.sources.key_alias || 'default'}`} />
+
+                    <label class="user-chip" style="justify-content:space-between;height:40px;">
+                      temperature
+                      <input type="checkbox" checked={routeOverrides.temperature} on:change={(e) => toggleRouteOverride('temperature', e.currentTarget.checked)} />
+                    </label>
+                    <input class="field" type="number" step="0.1" bind:value={routeValues.temperature} disabled={!routeOverrides.temperature} />
+
+                    <label class="user-chip" style="justify-content:space-between;height:40px;">
+                      max_output_tokens
+                      <input type="checkbox" checked={routeOverrides.max_output_tokens} on:change={(e) => toggleRouteOverride('max_output_tokens', e.currentTarget.checked)} />
+                    </label>
+                    <input class="field" type="number" step="1" bind:value={routeValues.max_output_tokens} disabled={!routeOverrides.max_output_tokens} />
+
+                    <label class="user-chip" style="justify-content:space-between;height:40px;">
+                      daily_budget_usd
+                      <input type="checkbox" checked={routeOverrides.cost_budget_daily_usd} on:change={(e) => toggleRouteOverride('cost_budget_daily_usd', e.currentTarget.checked)} />
+                    </label>
+                    <input class="field" type="number" step="0.01" bind:value={routeValues.cost_budget_daily_usd} disabled={!routeOverrides.cost_budget_daily_usd} />
+
+                    <label class="user-chip" style="justify-content:space-between;height:40px;">
+                      enabled
+                      <input type="checkbox" checked={routeOverrides.enabled} on:change={(e) => toggleRouteOverride('enabled', e.currentTarget.checked)} />
+                    </label>
+                    <label class="user-chip" style="justify-content:center;height:40px;gap:8px;">
+                      <input type="checkbox" bind:checked={routeValues.enabled} disabled={!routeOverrides.enabled} />
+                      enabled
+                    </label>
+                  </div>
+
+                  <div style="margin-top:8px;display:grid;grid-template-columns:1fr auto;gap:8px;align-items:center;">
+                    <label class="user-chip" style="justify-content:space-between;height:40px;">
+                      notes
+                      <input type="checkbox" checked={routeOverrides.notes} on:change={(e) => toggleRouteOverride('notes', e.currentTarget.checked)} />
+                    </label>
+                    <span class="admin-msg" style="margin:0;">source: {effective.sources.notes || 'default'}</span>
+                  </div>
+                  <textarea class="field" rows="2" bind:value={routeValues.notes} disabled={!routeOverrides.notes} style="margin-top:6px;"></textarea>
+
+                  <div style="margin-top:8px;border:1px solid var(--border-soft);border-radius:12px;padding:8px;">
+                    <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:8px;">
+                      <label class="user-chip" style="justify-content:space-between;height:36px;min-width:180px;">
+                        fallback_chain
+                        <input type="checkbox" checked={routeOverrides.fallback_chain} on:change={(e) => toggleRouteOverride('fallback_chain', e.currentTarget.checked)} />
+                      </label>
+                      <button class="ghost-btn focusable" type="button" on:click={addFallbackItem} disabled={!routeOverrides.fallback_chain}>Add Fallback</button>
+                    </div>
+                    <div class="queue-list" style="max-height:140px;">
+                      {#each routeFallbackChain as item, idx}
+                        <div class="queue-item" style="grid-template-columns:0.8fr 1fr 1fr auto;">
+                          <input class="field" placeholder="provider" bind:value={item.provider} disabled={!routeOverrides.fallback_chain} />
+                          <input class="field" placeholder="model_code" bind:value={item.model_code} disabled={!routeOverrides.fallback_chain} />
+                          <input
+                            class="field"
+                            placeholder="on (csv, e.g. timeout,rate_limit)"
+                            value={Array.isArray(item.on) ? item.on.join(',') : ''}
+                            on:input={(e) => {
+                              routeFallbackChain[idx].on = e.currentTarget.value.split(',').map((v) => v.trim()).filter(Boolean)
+                              routeFallbackChain = [...routeFallbackChain]
+                            }}
+                            disabled={!routeOverrides.fallback_chain}
+                          />
+                          <button class="icon-btn focusable" type="button" on:click={() => removeFallbackItem(idx)} disabled={!routeOverrides.fallback_chain}>×</button>
+                        </div>
+                      {/each}
+                    </div>
+                  </div>
+
+                  <details style="margin-top:8px;">
+                    <summary style="cursor:pointer;color:var(--text-muted);">Custom JSON</summary>
+                    <textarea class="field" rows="4" bind:value={routeCustomJson} style="margin-top:8px;"></textarea>
+                  </details>
+
+                  <div style="display:flex;gap:8px;justify-content:flex-end;margin-top:10px;">
+                    <button class="ghost-btn focusable" type="button" on:click={clearSelectedRouteOverrides}>Clear Overrides</button>
+                    <button class="btn-dark focusable" type="button" on:click={saveSelectedRouteConfig}>Save Route Config</button>
+                  </div>
+                {:else}
+                  <div class="admin-msg">No route found. Create/select a feature code first.</div>
+                {/if}
+              </section>
             </div>
+            {/if}
           </section>
         </section>
       {/if}
