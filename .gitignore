@@ -16,3 +16,4 @@ android/**/build/
 # IDE
 .idea/
 .vscode/
+run_mvp.sh

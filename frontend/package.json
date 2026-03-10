@@ -9,6 +9,7 @@
     "preview": "vite preview"
   },
   "dependencies": {
+    "qrcode": "^1.5.4",
     "svelte": "^4.2.19"
   },
   "devDependencies": {
